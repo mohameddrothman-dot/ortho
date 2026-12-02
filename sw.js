@@ -3,7 +3,7 @@
    مهم: كل ما تعدّل أي ملف، كبّر رقم VERSION (v1 → v2 ...)
    لحتى الموبايل ينزّل النسخة الجديدة.
    ========================================================= */
-const VERSION = 'v4';
+const VERSION = 'v5';
 const CACHE = 'ortho-' + VERSION;
 const FILES = [
   './', './index.html', './manifest.json',
@@ -13,7 +13,7 @@ const FILES = [
 ];
 
 self.addEventListener('install', e => {
-  e.waitUntil(caches.open(CACHE).then(c => c.addAll(FILES)).then(() => self.skipWaiting()));
+  e.waitUntil(caches.open(CACHE).then(c => c.addAll(FILES.map(f => new Request(f, { cache: 'reload' })))).then(() => self.skipWaiting()));
 });
 
 self.addEventListener('activate', e => {

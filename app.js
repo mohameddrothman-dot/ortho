@@ -2,8 +2,9 @@
    app.js — واجهة التطبيق (الشاشات والأزرار)
    ========================================================= */
 const S = {
-  patients: [], sessions: [],
-  settings: { waTemplate: DEFAULT_WA_TEMPLATE, lastBackup: null, firstUse: null },
+  patients: [], sessions: [], photos: [], // photos = معلومات صور الاستبيانات بدون الصور نفسها
+  settings: { waTemplate: DEFAULT_WA_TEMPLATE, surveyTemplate: DEFAULT_SURVEY_TEMPLATE, lastBackup: null, firstUse: null },
+  askSurvey: null, // بعد تسجيل تبديل سلك: اعرض رسالة الاستبيانات
   researchFilter: 'active', groupFilter: '',
   navCount: 0
 };
@@ -43,7 +44,9 @@ function goBackOr(hash) { if (S.navCount > 0) history.back(); else location.repl
 async function load() {
   S.patients = await DB.getAll('patients');
   S.sessions = await DB.getAll('sessions');
+  S.photos = await DB.getAll('photos');
   S.settings.waTemplate = await DB.getSetting('waTemplate', DEFAULT_WA_TEMPLATE);
+  S.settings.surveyTemplate = await DB.getSetting('surveyTemplate', DEFAULT_SURVEY_TEMPLATE);
   S.settings.lastBackup = await DB.getSetting('lastBackup', null);
   S.settings.firstUse = await DB.getSetting('firstUse', null);
 }
@@ -64,7 +67,7 @@ function waButton(p, big) {
 function patientRow(p, reasons) {
   const st = statusOf(p), t = todayStr(), sub = [];
   if (isResearch(p) && p.group) sub.push('<b class="grp grp-' + esc(p.group) + '">' + esc(p.group) + '</b>');
-  if (p.category === 'active' && p.startDate) sub.push('يوم ' + Math.max(0, diffDays(t, p.startDate)) + ' من ' + PROTOCOL.durationDays);
+  if (p.category === 'active' && p.startDate) sub.push('يوم ' + Math.max(0, diffDays(t, p.startDate)) + ' من ' + researchDays(p));
   if (p.category === 'finished') sub.push('بحث منتهي');
   if (st.next && !st.lateGroup && st.next.date >= t) sub.push('الجاي: ' + fmtShort(st.next.date) + (st.next.important ? ' ❗' : ''));
   const late = st.lateGroup ? '<span class="badge late">متأخر ' + daysTxt(st.maxLate) + '</span>' : '';
@@ -181,6 +184,10 @@ function viewPatient(id) {
     h += viewProtocol(p, st.items, t);
   }
 
+  if (p.category === 'active' || S.photos.some(f => f.patientId === p.id)) {
+    h += '<button class="btn block" onclick="go(\'survey/' + p.id + '\')">📋 استبيانات المريض</button>';
+  }
+
   if (p.category !== 'archive') {
     h += '<div class="card next-box"><span>الموعد الجاي:</span> <b>' + (st.next ? fmtDate(st.next.date) : 'مو محدد') + '</b>' +
       (st.next && st.next.auto ? ' <small>(حسب البروتوكول — ' + esc(st.next.label) + ')</small>'
@@ -191,34 +198,43 @@ function viewPatient(id) {
     '<button class="btn primary block" onclick="go(\'session/' + p.id + '\')">' + I.plus + 'تسجيل جلسة جديدة</button>';
   h += ss.length ? ss.map(s => sessionCard(p, s)).join('') : emptyBox('ما في جلسات مسجّلة');
   h += '<button class="btn danger-outline block mt" onclick="App.deletePatient(\'' + p.id + '\')">' + I.trash + 'حذف المريض</button>';
-  // نافذة التسجيل السريع لمواعيد البروتوكول
-  if (p.category === 'active') h += '<dialog id="qd" class="sheet"><form class="form" onsubmit="App.saveQuick(event,\'' + p.id + '\')">' +
-    '<h3 id="qd-title"></h3><label>انعمل بتاريخ<input type="date" name="date" required></label>' +
+  // نافذة مواعيد البروتوكول: تسجيل سريع + تعديل الموعد
+  if (p.category === 'active') h += '<dialog id="qd" class="sheet"><h3 id="qd-title"></h3>' +
+    '<form class="form qd-done" onsubmit="App.saveQuick(event,\'' + p.id + '\')">' +
+    '<label>انعمل بتاريخ<input type="date" name="date" required></label>' +
     '<div class="checks"><label class="check"><input type="checkbox" name="wire"><span>تم تبديل السلك</span></label>' +
     '<label class="check"><input type="checkbox" name="xray"><span>تم التصوير</span></label></div>' +
-    '<div class="btn-row"><button class="btn primary" type="submit">حفظ</button>' +
-    '<button class="btn" type="button" onclick="this.closest(\'dialog\').close()">إلغاء</button></div></form></dialog>';
+    '<button class="btn primary block" type="submit">حفظ إنو انعمل ✓</button></form>' +
+    '<form class="form move-form" onsubmit="App.saveMove(event,\'' + p.id + '\')">' +
+    '<div class="lbl">تعديل تاريخ الموعد</div>' +
+    '<label>الموعد الجديد<input type="date" name="newDate" required></label>' +
+    '<label class="check"><input type="checkbox" name="shift" checked><span id="qd-shift"></span></label>' +
+    '<label class="check"><input type="checkbox" name="shiftOther"><span id="qd-shift-other"></span></label>' +
+    '<button class="btn block" type="submit">حفظ الموعد الجديد</button></form>' +
+    '<button class="btn block" type="button" onclick="this.closest(\'dialog\').close()">إلغاء</button></dialog>';
   return h;
 }
 
 function viewProtocol(p, items, t) {
   if (!p.startDate) return '<div class="banner warn">حط تاريخ بداية العلاج لينحسبوا مواعيد البروتوكول.</div>';
-  const day = Math.max(0, diffDays(t, p.startDate)), pct = Math.min(100, Math.round(day / PROTOCOL.durationDays * 100));
+  const total = researchDays(p), day = Math.max(0, diffDays(t, p.startDate)), pct = Math.min(100, Math.round(day / total * 100));
   const nextUp = items.find(i => i.status === 'upcoming');
   const rows = items.map(i => {
     const chip = i.status === 'done' ? '<span class="badge ok">منجز ✓ ' + fmtShort(i.doneDate) + '</span>'
       : i.status === 'doneLate' ? '<span class="badge warn">منجز متأخراً ' + fmtShort(i.doneDate) + '</span>'
       : i.status === 'late' ? '<span class="badge late">متأخر ' + daysTxt(i.lateDays) + '</span>'
       : '<span class="badge up">قادم' + (diffDays(i.due, t) === 0 ? ' — اليوم' : ' بعد ' + daysTxt(diffDays(i.due, t))) + '</span>';
-    const tap = i.status === 'late' || (i.status === 'upcoming' && diffDays(i.due, t) <= PROTOCOL.doneWindow);
+    const tap = i.status === 'late' || i.status === 'upcoming';
     return '<tr class="' + (i === nextUp ? 'hl' : '') + (tap ? ' tap' : '') + '"' +
       (tap ? ' onclick="App.quickDone(\'' + p.id + '\',\'' + i.type + '\',\'' + i.due + '\',' + i.n + ')"' : '') + '><td><span class="dot ' + i.type + '"></span>' + (i.type === 'wire' ? 'سلك ' : 'تصوير ') + i.n +
-      ' <small>يوم ' + i.day + '</small></td><td>' + fmtShort(i.due) + '</td><td>' + chip + '</td></tr>';
+      ' <small>يوم ' + i.day + '</small></td><td>' + fmtShort(i.due) + (i.moved ? ' <small class="moved">معدّل</small>' : '') + '</td><td>' + chip + '</td></tr>';
   }).join('');
-  return '<div class="card"><div class="prog-head"><b>البروتوكول</b><span>يوم ' + day + ' من ' + PROTOCOL.durationDays + '</span></div>' +
+  const anyMoved = items.some(i => i.moved);
+  return '<div class="card"><div class="prog-head"><b>البروتوكول</b><span>يوم ' + day + ' من ' + total + '</span></div>' +
     '<div class="prog"><div style="width:' + pct + '%"></div></div>' +
     '<table class="proto"><tbody>' + rows + '</tbody></table>' +
-    (items.some(i => i.status === 'late') ? '<p class="hint">👆 اكبس على أي موعد متأخر لتسجّل إنو انعمل.</p>' : '') + '</div>';
+    (items.some(i => i.status === 'late' || i.status === 'upcoming') ? '<p class="hint">👆 اكبس على أي موعد لتسجّل إنو انعمل أو لتعدّل تاريخو.</p>' : '') +
+    (anyMoved ? '<button class="btn small" onclick="App.resetMoves(\'' + p.id + '\')">رجّع المواعيد الأصلية</button>' : '') + '</div>';
 }
 
 function sessionCard(p, s) {
@@ -231,6 +247,7 @@ function sessionCard(p, s) {
     '<button class="icon-btn" onclick="go(\'session/' + p.id + '/' + s.id + '\')" aria-label="تعديل">' + I.edit + '</button>' +
     '<button class="icon-btn" onclick="App.deleteSession(\'' + s.id + '\')" aria-label="حذف">' + I.trash + '</button></div></div>' +
     (chips.length ? '<div class="s-chips">' + chips.join(' ') + '</div>' : '') +
+    (s.wire && p.category === 'active' ? '<div class="btn-row">' + surveySendButton(p, s) + '</div>' : '') +
     field('العمل المنجز', s.work) + field('المطلوب بالجلسة الجاية', s.nextRequired) + field('ملاحظات', s.notes) +
     (s.nextDate ? '<div class="s-field"><span>الموعد الجاي</span>' + fmtDate(s.nextDate) + (s.important ? ' — <b class="txt-late">مهم الالتزام</b>' : '') + '</div>' : '') +
     '</div>';
@@ -288,6 +305,158 @@ function viewSessionForm(pid, sid) {
   return h;
 }
 
+/* ---------- الاستبيانات ---------- */
+function photosOf(pid) { return S.photos.filter(f => f.patientId === pid); }
+function surveyText(p, s) { return surveyMessage(S.settings.surveyTemplate, p.name, s.date); }
+function surveySendButton(p, s) {
+  const link = p.phone ? waLink(p.phone, surveyText(p, s)) : null;
+  if (!link) return '<button type="button" class="btn small" onclick="App.copySurvey(\'' + p.id + '\',\'' + s.id + '\')">انسخ رسالة الاستبيانات (ما في رقم)</button>';
+  return '<a class="wa-btn big" href="' + esc(link) + '" target="_blank" rel="noopener">' + I.wa + '<span>ابعت رسالة الاستبيانات</span></a>';
+}
+function surveyBadge(sl, t) {
+  if (sl.status === 'done') return '<span class="badge ok">انرفع ✓</span>';
+  if (sl.status === 'today') return '<span class="badge today">اليوم</span>';
+  if (sl.status === 'missing') return '<span class="badge late">ناقص</span>';
+  return '<span class="badge up">باقي ' + daysTxt(diffDays(sl.due, t)) + '</span>';
+}
+
+function viewSurveys() {
+  const t = todayStr();
+  const list = S.patients.filter(p => p.category === 'active').sort((a, b) => a.name.localeCompare(b.name, 'ar'));
+  if (!list.length) return emptyBox('ما في مرضى بحث نشط');
+  const pending = [];
+  const rows = list.map(p => {
+    const ph = photosOf(p.id), ss = surveySessions(sessionsOf(p.id), ph);
+    ss.forEach(s => surveySlots(s, ph, t).forEach(sl => {
+      if ((sl.status === 'today' || sl.status === 'missing') && diffDays(t, sl.due) <= SURVEY_RECENT) pending.push({ p, sl });
+    }));
+    let sub = 'لسا ما في جلسة تبديل سلك';
+    if (ss.length) {
+      const done = surveySlots(ss[0], ph, t).filter(x => x.status === 'done').length;
+      sub = 'آخر تبديل سلك ' + fmtShort(ss[0].date) + ' · انرفع ' + done + ' من ' + SURVEY_SLOTS.length;
+    }
+    return '<div class="row" onclick="go(\'survey/' + p.id + '\')"><div class="row-main"><div class="row-title">' + esc(p.name) + '</div>' +
+      '<div class="row-sub">' + sub + '</div></div></div>';
+  }).join('');
+  pending.sort((a, b) => b.sl.due.localeCompare(a.sl.due) || a.p.name.localeCompare(b.p.name, 'ar'));
+  const pend = pending.map(x => '<div class="row" onclick="go(\'survey/' + x.p.id + '\')"><div class="row-main"><div class="row-title">' + esc(x.p.name) + '</div>' +
+    '<div class="row-sub">' + x.sl.label + ' — ' + fmtDate(x.sl.due) + '</div></div>' + surveyBadge(x.sl, t) + '</div>').join('');
+  return '<h2>المطلوب هلأ <span class="count">' + pending.length + '</span></h2>' +
+    (pend ? '<div class="card list">' + pend + '</div>' : emptyBox('ما في استبيانات ناقصة 👌')) +
+    '<h2>مرضى البحث النشط <span class="count">' + list.length + '</span></h2><div class="card list">' + rows + '</div>';
+}
+
+function viewSurvey(pid) {
+  const p = getPatient(pid);
+  if (!p) return emptyBox('المريض مو موجود');
+  const t = todayStr(), ph = photosOf(pid), ss = surveySessions(sessionsOf(pid), ph);
+  let h = '<button class="btn block" onclick="go(\'patient/' + p.id + '\')">صفحة المريض: ' + esc(p.name) + '</button>';
+  if (!ss.length) return h + emptyBox('لسا ما في جلسة تبديل سلك.<br>لما تسجّل جلسة وتعلّم "تم تبديل السلك" بتطلع استبياناتها هون.');
+  return h + ss.map(s => '<div class="card form"><h3>جلسة ' + fmtDate(s.date) + '</h3>' +
+    (p.category === 'active' ? '<div class="btn-row" style="margin:0 0 10px">' + surveySendButton(p, s) + '</div>' : '') +
+    surveySlots(s, ph, t).map(sl => '<div class="sv-slot"><div class="sv-head"><div><b>' + sl.label + '</b> <small>' + fmtDate(sl.due) + '</small></div>' +
+      surveyBadge(sl, t) + '</div><div class="sv-thumbs">' +
+      sl.photos.map(f => '<button type="button" class="sv-thumb" onclick="App.openPhoto(\'' + f.id + '\')" aria-label="عرض الصورة"><img data-photo="' + f.id + '" alt=""></button>').join('') +
+      '<label class="sv-add">' + I.plus + '<span>رفع صورة</span><input type="file" accept="image/*" multiple hidden onchange="App.addPhotos(this,\'' + pid + '\',\'' + s.id + '\',' + sl.d + ')"></label>' +
+      '</div></div>').join('') + '</div>').join('') +
+    '<dialog id="pv" class="sheet"><img id="pv-img" class="sv-view" alt="صورة الاستبيان">' +
+    '<div class="btn-row"><a id="pv-down" class="btn">تنزيل</a><button type="button" id="pv-del" class="btn danger-outline">حذف</button>' +
+    '<button type="button" class="btn" onclick="this.closest(\'dialog\').close()">إغلاق</button></div></dialog>';
+}
+
+function fillThumbs() {
+  document.querySelectorAll('img[data-photo]').forEach(async img => {
+    const data = await DB.getPhotoData(img.dataset.photo);
+    if (data) img.src = data;
+  });
+}
+
+/* نافذة بعد تسجيل تبديل السلك */
+function showSurveyPrompt(pid, sid) {
+  const p = getPatient(pid), s = S.sessions.find(x => x.id === sid);
+  if (!p || !s) return;
+  const d = document.createElement('dialog');
+  d.className = 'sheet';
+  d.innerHTML = '<h3>رسالة الاستبيانات</h3><div class="sv-msg">' + nl2br(surveyText(p, s)) + '</div>' +
+    '<div class="btn-row">' + surveySendButton(p, s) + '</div>' +
+    '<div class="btn-row"><button type="button" class="btn" data-go>صفحة الاستبيانات</button><button type="button" class="btn" data-close>مو هلأ</button></div>';
+  d.querySelector('[data-close]').onclick = () => d.close();
+  d.querySelector('[data-go]').onclick = () => go('survey/' + pid);
+  const link = d.querySelector('a.wa-btn');
+  if (link) link.addEventListener('click', () => setTimeout(() => d.close(), 300));
+  d.addEventListener('close', () => d.remove());
+  $('#main').appendChild(d);
+  d.showModal();
+}
+
+/* تصغير الصورة قبل الحفظ (أطول ضلع 1400) حتى ما تكبر النسخة الاحتياطية */
+async function compressImage(file) {
+  const url = URL.createObjectURL(file);
+  try {
+    const img = new Image();
+    img.src = url;
+    await img.decode();
+    const k = Math.min(1, 1400 / Math.max(img.naturalWidth, img.naturalHeight));
+    const c = document.createElement('canvas');
+    c.width = Math.round(img.naturalWidth * k); c.height = Math.round(img.naturalHeight * k);
+    const x = c.getContext('2d');
+    x.fillStyle = '#fff'; x.fillRect(0, 0, c.width, c.height);
+    x.drawImage(img, 0, 0, c.width, c.height);
+    return c.toDataURL('image/jpeg', 0.7);
+  } finally { URL.revokeObjectURL(url); }
+}
+
+/* ---------- ملف النسخة الاحتياطية ----------
+   مع الصور: سطر أول فيه كل البيانات وبعدين كل صورة بسطر (JSON صالح)،
+   حتى ما نحمّل كل الصور بالذاكرة. النسخ القديمة بتنقرا متل ما كانت.
+   بيرجّع البيانات مع photoCount (null = نسخة بدون صور)، وبيسلّم الصور لـ onPhotos على دفعات. */
+async function readBackup(file, onPhotos) {
+  const whole = async () => {
+    const data = JSON.parse(await file.text());
+    const list = Array.isArray(data.photos) ? data.photos : null;
+    delete data.photos;
+    data.photoCount = list ? list.length : null;
+    if (list && onPhotos) await onPhotos(list);
+    return data;
+  };
+  const reader = file.stream().pipeThrough(new TextDecoderStream()).getReader();
+  let chunks = [], head = null, batch = [], count = 0, ended = false;
+  const flush = async () => { if (batch.length && onPhotos) await onPhotos(batch); batch = []; };
+  const line = async text => {
+    text = text.trim();
+    if (head === null) {
+      if (!text.endsWith('"photos":[')) return false;
+      head = JSON.parse(text + ']}');
+    } else if (text === ']}') ended = true;
+    else if (text) {
+      const photo = JSON.parse(text.replace(/^,|,$/g, ''));
+      if (!photo.id || !photo.data) throw new Error('bad photo');
+      count++; batch.push(photo);
+      if (batch.length >= 10) await flush();
+    }
+    return true;
+  };
+  for (;;) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    let from = 0, nl;
+    while ((nl = value.indexOf('\n', from)) >= 0) {
+      chunks.push(value.slice(from, nl));
+      const ok = await line(chunks.join(''));
+      chunks = []; from = nl + 1;
+      if (!ok) { reader.cancel(); return whole(); }
+    }
+    chunks.push(value.slice(from));
+  }
+  if (head === null) return whole();
+  await line(chunks.join(''));
+  if (!ended) throw new Error('truncated');
+  await flush();
+  delete head.photos;
+  head.photoCount = count;
+  return head;
+}
+
 /* ---------- الإعدادات ---------- */
 function viewSettings() {
   const lb = S.settings.lastBackup;
@@ -299,8 +468,16 @@ function viewSettings() {
     '<button class="btn" onclick="App.resetTemplate()">النص الافتراضي</button></div>' +
     '<p class="hint">مثال: ' + esc(fillTemplate(S.settings.waTemplate, 'أحمد', fmtDate(addDays(todayStr(), 7)))) + '</p></div>' +
 
+    '<div class="card form"><h3>رسالة الاستبيانات</h3>' +
+    '<p class="hint">{التواريخ} بينحط محلها جدول التواريخ الأربعة، و{الاسم} اسم المريض.</p>' +
+    '<textarea id="sv-tpl" rows="5">' + esc(S.settings.surveyTemplate) + '</textarea>' +
+    '<div class="btn-row"><button class="btn primary" onclick="App.saveSurveyTemplate()">حفظ</button>' +
+    '<button class="btn" onclick="App.resetSurveyTemplate()">النص الافتراضي</button></div></div>' +
+
     '<div class="card form"><h3>النسخ الاحتياطي</h3>' +
     '<p>آخر نسخة: <b>' + (lb ? fmtDate(lb.slice(0, 10)) : 'ولا مرة') + '</b></p>' +
+    '<p class="hint">النسخة بتشمل صور الاستبيانات (' + S.photos.length + ' صورة، حوالي ' +
+    Math.round(S.photos.reduce((n, f) => n + (f.size || 0), 0) / 1048576 * 10) / 10 + ' ميغا).</p>' +
     '<p class="hint">بينزل ملف بمجلد التنزيلات (Downloads). ابعتو لحالك على واتساب أو حطّو على Google Drive ليكون بأمان.</p>' +
     '<button class="btn primary block" onclick="App.exportBackup()">تصدير نسخة احتياطية</button>' +
     '<label class="btn block">استيراد نسخة احتياطية<input type="file" accept=".json,application/json" hidden onchange="App.importBackup(this)"></label></div>' +
@@ -315,7 +492,7 @@ function viewSettings() {
 }
 
 /* ---------- التنقّل ---------- */
-const TITLES = { home: 'متابعة التقويم', research: 'مرضى البحث', archive: 'الأرشيف', rare: 'الحالات النادرة', settings: 'الإعدادات' };
+const TITLES = { home: 'متابعة التقويم', research: 'مرضى البحث', surveys: 'الاستبيانات', archive:'الأرشيف', rare: 'الحالات النادرة', settings: 'الإعدادات' };
 
 function render() {
   const parts = (location.hash.replace(/^#\/?/, '') || 'home').split('/');
@@ -323,6 +500,8 @@ function render() {
   let html, title = TITLES[view] || '', tab = view, sub = false;
   switch (view) {
     case 'research': html = viewResearch(); break;
+    case 'surveys': html = viewSurveys(); break;
+    case 'survey': { const p = getPatient(a); html = viewSurvey(a); title = p ? 'استبيانات ' + p.name : ''; tab = 'surveys'; sub = true; break; }
     case 'archive': case 'rare': html = viewCategory(view); break;
     case 'settings': html = viewSettings(); sub = true; break;
     case 'patient': { const p = getPatient(a); html = viewPatient(a); title = p ? p.name : ''; tab = p ? tabOf(p) : ''; sub = true; break; }
@@ -337,6 +516,11 @@ function render() {
   document.querySelectorAll('.tabbar a').forEach(el => el.classList.toggle('on', el.dataset.tab === tab));
   if (view === 'new' || view === 'edit') App.toggleGroup();
   if (view === 'session') { App.sessionHint(a); App.nextLabel(); }
+  if (view === 'survey') fillThumbs();
+  if (S.askSurvey && view !== 'session') {
+    const ask = S.askSurvey; S.askSurvey = null;
+    if ((view === 'patient' || view === 'survey') && a === ask.pid) showSurveyPrompt(ask.pid, ask.sid);
+  }
 }
 function tabOf(p) { return isResearch(p) ? 'research' : p.category; }
 
@@ -368,14 +552,22 @@ const App = {
     if (!p.name) return toast('اكتب اسم المريض');
     if (p.phone && !isValidSyrianPhone(p.phone) && !confirm('رقم الهاتف مو بصيغة 09xxxxxxxx (10 أرقام). بدك تحفظ هيك؟')) return;
     if (p.category === 'active' && !p.startDate) return toast('مريض البحث النشط بدو تاريخ بداية');
+    // تغيّر تاريخ البداية: المواعيد المعدّلة يدوياً بترجع تنحسب من جديد
+    const old = id ? getPatient(id) : null;
+    if (old && old.startDate !== p.startDate && p.moves) {
+      if ((Object.keys(p.moves.wire || {}).length || Object.keys(p.moves.xray || {}).length) &&
+        !confirm('غيّرت تاريخ البداية، فالمواعيد اللي عدّلتها يدوياً رح ترجع تنحسب من جديد. متابعة؟')) return;
+      delete p.moves;
+    }
     await DB.put('patients', p); await load();
     toast('انحفظ ✓');
     if (id) goBackOr('patient/' + id); else location.replace('#/patient/' + p.id);
   },
   async deletePatient(id) {
     const p = getPatient(id);
-    if (!confirm('متأكد بدك تحذف "' + p.name + '" مع كل جلساته؟ ما في رجعة.')) return;
-    await DB.removePatient(id, sessionsOf(id).map(s => s.id)); await load();
+    const n = photosOf(id).length;
+    if (!confirm('متأكد بدك تحذف "' + p.name + '" مع كل جلساته' + (n ? ' وصور استبياناته (' + n + ')' : '') + '؟ ما في رجعة.')) return;
+    await DB.removePatient(id, sessionsOf(id).map(s => s.id), photosOf(id).map(f => f.id)); await load();
     toast('انحذف'); location.replace('#/' + tabOf(p));
   },
   async finishResearch(id) {
@@ -424,6 +616,14 @@ const App = {
   quickDone(pid, type, due, n) {
     const d = $('#qd'), f = d.querySelector('form'), t = todayStr();
     const items = statusOf(getPatient(pid)).items;
+    // "انعمل" بيظهر بس للموعد المتأخر أو القريب، أما التعديل فلأي موعد
+    f.hidden = diffDays(due, t) > PROTOCOL.doneWindow;
+    const name = x => x === 'wire' ? 'السلك' : 'التصوير', mf = d.querySelector('.move-form');
+    mf.dataset.type = type; mf.dataset.n = n;
+    mf.elements.newDate.value = due < t ? t : due;
+    mf.elements.shift.checked = true; mf.elements.shiftOther.checked = false;
+    $('#qd-shift').textContent = 'اسحب مواعيد ' + name(type) + ' اللي بعدو بنفس الفرق';
+    $('#qd-shift-other').textContent = 'واسحب كمان مواعيد ' + name(type === 'wire' ? 'xray' : 'wire') + ' من هالتاريخ وطالع';
     f.elements.date.value = due > t ? t : due;
     f.elements.wire.checked = type === 'wire';
     f.elements.xray.checked = type === 'xray';
@@ -432,6 +632,41 @@ const App = {
     if (other) f.elements[other.type].checked = true;
     $('#qd-title').textContent = (type === 'wire' ? 'تبديل سلك ' : 'تصوير ') + n + ' — موعده ' + fmtDate(due);
     d.showModal();
+  },
+  /* تعديل موعد يدوياً، مع خيار سحب اللي بعدو */
+  async saveMove(e, pid) {
+    e.preventDefault();
+    const f = e.target, type = f.dataset.type, n = +f.dataset.n, newDate = f.elements.newDate.value;
+    if (!newDate) return toast('اختار التاريخ');
+    const p = getPatient(pid);
+    if (newDate === typeDues(p, type)[n - 1]) return toast('نفس الموعد');
+    const res = moveAppointment(p, statusOf(p).items, type, n, newDate, f.elements.shift.checked, f.elements.shiftOther.checked);
+    // alert وليس toast: النافذة المفتوحة بتغطي الـ toast
+    if (res.error) return alert('ما بيمشي: هيك ' + (res.error.type === 'wire' ? 'تبديل السلك ' : 'التصوير ') + res.error.n +
+      ' بيصير قبل الموعد اللي قبلو أو بنفس يومو. اختار تاريخ تاني أو علّم خيار السحب.');
+    await App.applyMoves(p, res.moves);
+    $('#qd').close(); toast('انعدّل الموعد ✓'); render();
+  },
+  async resetMoves(pid) {
+    if (!confirm('ترجيع كل مواعيد السلك والتصوير لتواريخها الأصلية حسب البروتوكول؟')) return;
+    await App.applyMoves(getPatient(pid), null);
+    toast('رجعت المواعيد الأصلية'); render();
+  },
+  async applyMoves(p, moves) {
+    const np = { ...p };
+    if (moves) np.moves = moves; else delete np.moves;
+    // إذا "الموعد الجاي" بآخر جلسة كان واحد من المواعيد اللي تغيّرت، منحدّثه كمان
+    const last = sortSessionsDesc(sessionsOf(p.id))[0];
+    let nextDate = null;
+    if (last && last.nextDate) for (const type of ['wire', 'xray']) {
+      const i = typeDues(p, type).indexOf(last.nextDate);
+      if (i < 0) continue;
+      const d = typeDues(np, type)[i];
+      if (d !== last.nextDate && d > last.date) { nextDate = d; break; }
+    }
+    await DB.put('patients', np);
+    if (nextDate) await DB.put('sessions', { ...last, nextDate });
+    await load();
   },
   async saveQuick(e, pid) {
     e.preventDefault();
@@ -446,6 +681,7 @@ const App = {
       work: [wire && 'تبديل السلك', xray && 'تصوير'].filter(Boolean).join(' + '), notes: 'تسجيل سريع' };
     if (p.demo) s.demo = true;
     await DB.put('sessions', s); await load();
+    if (wire && !(same && same.wire) && date === todayStr()) S.askSurvey = { pid, sid: s.id };
     $('#qd').close(); toast('انسجّل ✓'); render();
   },
   async saveSession(e, pid, sid) {
@@ -462,11 +698,60 @@ const App = {
     if (s.nextDate && s.nextDate <= s.date) return toast('الموعد الجاي لازم يكون بعد تاريخ الجلسة');
     if (p.demo) s.demo = true;
     await DB.put('sessions', s); await load();
+    if (p.category === 'active' && s.wire && !(old && old.wire) && s.date === todayStr()) S.askSurvey = { pid, sid: s.id };
     toast('انحفظت الجلسة ✓'); goBackOr('patient/' + pid);
   },
   async deleteSession(sid) {
-    if (!confirm('حذف هالجلسة؟')) return;
-    await DB.remove('sessions', sid); await load(); toast('انحذفت'); render();
+    const ph = S.photos.filter(f => f.sessionId === sid);
+    if (!confirm('حذف هالجلسة؟' + (ph.length ? '\nانتباه: رح تنحذف كمان صور الاستبيانات المرفوعة عليها (' + ph.length + ').' : ''))) return;
+    await DB.removeSession(sid, ph.map(f => f.id)); await load(); toast('انحذفت'); render();
+  },
+
+  async addPhotos(input, pid, sid, slot) {
+    const files = [...input.files];
+    input.value = '';
+    if (!files.length) return;
+    toast('عم احفظ…');
+    let ok = 0;
+    for (const file of files) {
+      try {
+        const data = await compressImage(file);
+        await DB.addPhoto({ id: DB.newId(), patientId: pid, sessionId: sid, slot, createdAt: Date.now(), size: data.length }, data);
+        ok++;
+      } catch (err) {
+        alert('ما قدرت احفظ الصورة "' + file.name + '". تأكد إنها صورة وإنو في مساحة بالموبايل.');
+      }
+    }
+    await load(); render();
+    if (ok) toast('انرفعت ' + (ok === 1 ? 'الصورة' : ok + ' صور') + ' ✓');
+  },
+  async openPhoto(id) {
+    const data = await DB.getPhotoData(id), d = $('#pv'), f = S.photos.find(x => x.id === id);
+    if (!data || !d || !f) return toast('الصورة مو موجودة');
+    const p = getPatient(f.patientId), s = S.sessions.find(x => x.id === f.sessionId);
+    $('#pv-img').src = data;
+    const a = $('#pv-down');
+    a.href = data;
+    a.download = 'استبيان-' + (p ? p.name : '') + '-' + (s ? s.date : '') + '-يوم' + f.slot + '.jpg';
+    $('#pv-del').onclick = async () => {
+      if (!confirm('حذف هالصورة؟ ما في رجعة.')) return;
+      await DB.removePhoto(id); await load(); toast('انحذفت'); render();
+    };
+    d.showModal();
+  },
+  async copySurvey(pid, sid) {
+    const text = surveyText(getPatient(pid), S.sessions.find(x => x.id === sid));
+    try { await navigator.clipboard.writeText(text); alert('انتسخت الرسالة ✓'); }
+    catch (err) { prompt('انسخ الرسالة:', text); }
+  },
+  async saveSurveyTemplate() {
+    const v = $('#sv-tpl').value.trim();
+    if (!v) return toast('النص فاضي');
+    if (!v.includes('{التواريخ}') && !confirm('النص ما فيه {التواريخ}، يعني الرسالة رح تنبعت بدون تواريخ. بدك تحفظ هيك؟')) return;
+    await DB.setSetting('surveyTemplate', v); S.settings.surveyTemplate = v; toast('انحفظ ✓');
+  },
+  async resetSurveyTemplate() {
+    await DB.setSetting('surveyTemplate', DEFAULT_SURVEY_TEMPLATE); S.settings.surveyTemplate = DEFAULT_SURVEY_TEMPLATE; toast('رجع النص الافتراضي'); render();
   },
 
   async saveTemplate() {
@@ -479,9 +764,21 @@ const App = {
   },
 
   async exportBackup() {
-    const data = { app: 'ortho-followup', version: 1, exportedAt: new Date().toISOString(),
-      patients: S.patients, sessions: S.sessions, settings: { waTemplate: S.settings.waTemplate } };
-    const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
+    const data = { app: 'ortho-followup', version: 2, exportedAt: new Date().toISOString(),
+      patients: S.patients, sessions: S.sessions,
+      settings: { waTemplate: S.settings.waTemplate, surveyTemplate: S.settings.surveyTemplate } };
+    if (S.photos.length) toast('عم جهّز النسخة…');
+    const parts = [JSON.stringify(data).slice(0, -1) + ',"photos":[\n'];
+    let first = true;
+    for (const f of S.photos) {
+      const img = await DB.getPhotoData(f.id);
+      if (!img) continue;
+      // كل صورة Blob لحالها حتى ما تتجمّع كلها بنص واحد
+      parts.push(new Blob([(first ? '' : ',') + JSON.stringify({ ...f, data: img }) + '\n']));
+      first = false;
+    }
+    parts.push(']}');
+    const blob = new Blob(parts, { type: 'application/json' });
     const url = URL.createObjectURL(blob), a = document.createElement('a');
     a.href = url; a.download = 'ortho-backup-' + todayStr() + '.json';
     document.body.appendChild(a); a.click(); a.remove();
@@ -492,22 +789,44 @@ const App = {
   },
   async importBackup(input) {
     const file = input.files[0]; if (!file) return;
+    const had = new Set(S.photos.map(f => f.id)), added = [];
     try {
-      const data = JSON.parse(await file.text());
+      // القراءة الأولى: فحص الملف كامل وعدّ محتواه، بدون ما نغيّر شي
+      const data = await readBackup(file);
       if (!Array.isArray(data.patients) || !Array.isArray(data.sessions)) throw new Error('bad');
-      if (!confirm('الملف فيه ' + data.patients.length + ' مريض و' + data.sessions.length + ' جلسة.\nرح ينحذف كل شي موجود حالياً وينستبدل بمحتوى الملف. متأكد؟')) return;
-      await DB.replaceAll(data.patients, data.sessions);
+      const hasPhotos = data.photoCount !== null;
+      // نسخة قديمة بدون صور: منخلّي الصور اللي جلستها موجودة بالنسخة
+      let dropIds = hasPhotos ? [] : S.photos.filter(f => !data.sessions.some(s => s.id === f.sessionId && s.patientId === f.patientId)).map(f => f.id);
+      let note = '';
+      if (hasPhotos) note = ' و' + data.photoCount + ' صورة استبيان';
+      else if (S.photos.length) note = '\n(نسخة قديمة بدون صور' + (dropIds.length ? '، و' + dropIds.length + ' من صورك الحالية رح تنحذف' : '') + ')';
+      if (!confirm('الملف فيه ' + data.patients.length + ' مريض و' + data.sessions.length + ' جلسة' + note + '.\nرح ينحذف كل شي موجود حالياً وينستبدل بمحتوى الملف. متأكد؟')) return;
+      if (hasPhotos) {
+        // القراءة التانية: منضيف الصور على دفعات، والقديم ما بينحذف إلا بعد ما يخلص كل شي
+        toast('عم استورد…');
+        const inFile = new Set();
+        await readBackup(file, async batch => {
+          batch.forEach(f => { inFile.add(f.id); if (!had.has(f.id)) added.push(f.id); });
+          await DB.putPhotos(batch);
+        });
+        dropIds = [...had].filter(id => !inFile.has(id));
+      }
+      await DB.replaceAll(data.patients, data.sessions, dropIds);
+      added.length = 0;
       if (data.settings && data.settings.waTemplate) await DB.setSetting('waTemplate', data.settings.waTemplate);
+      if (data.settings && data.settings.surveyTemplate) await DB.setSetting('surveyTemplate', data.settings.surveyTemplate);
       await DB.setSetting('lastBackup', new Date().toISOString());
       await load(); toast('رجعت البيانات ✓'); render();
     } catch (err) {
-      alert('هالملف مو نسخة احتياطية صالحة من التطبيق.');
+      // فشل بالنص: منشيل الصور اللي انضافت، والبيانات القديمة متل ما هي
+      if (added.length) await DB.removePhotos(added).catch(() => {});
+      alert(err && err.name === 'QuotaExceededError' ? 'ما في مساحة كافية بالموبايل. بياناتك الحالية ما تغيّرت.' : 'هالملف مو نسخة احتياطية صالحة من التطبيق.');
     } finally { input.value = ''; }
   },
 
   async deleteDemo() {
     if (!confirm('حذف كل المرضى التجريبيين مع جلساتهم؟')) return;
-    for (const p of S.patients.filter(x => x.demo)) await DB.removePatient(p.id, sessionsOf(p.id).map(s => s.id));
+    for (const p of S.patients.filter(x => x.demo)) await DB.removePatient(p.id, sessionsOf(p.id).map(s => s.id), photosOf(p.id).map(f => f.id));
     await load(); toast('انحذفت البيانات التجريبية'); render();
   },
   async addDemo() { await seedDemo(); await load(); toast('انضافت البيانات التجريبية'); render(); }

@@ -70,21 +70,94 @@ function nextAppointment(sessions) {
 function protocolItems(p, sessions, today) {
   if (p.category !== 'active' || !p.startDate) return [];
   const t = toDay(today), s0 = toDay(p.startDate), items = [];
-  const kinds = [['wire', PROTOCOL.wireEvery], ['xray', PROTOCOL.xrayEvery]];
-  for (const [type, every] of kinds) {
-    for (let k = 1; k * every <= PROTOCOL.durationDays; k++) {
-      const due = s0 + k * every;
-      const w = PROTOCOL.doneWindow;
+  for (const type of ['wire', 'xray']) {
+    const every = typeEvery(type), dues = typeDues(p, type).map(toDay);
+    dues.forEach((due, i) => {
+      const k = i + 1, w = PROTOCOL.doneWindow;
+      const nextDue = i + 1 < dues.length ? dues[i + 1] : due + every;
       let match = sessions.find(x => x[type] && x.date && Math.abs(toDay(x.date) - due) <= w);
       let status = 'upcoming', lateDays = 0;
       if (match) status = 'done';
       // انعمل بس متأخر (بعد النافذة وقبل الموعد اللي بعدو من نفس النوع)
-      else if ((match = sessions.find(x => x[type] && x.date && toDay(x.date) > due + w && toDay(x.date) < due + every - w))) status = 'doneLate';
+      else if ((match = sessions.find(x => x[type] && x.date && toDay(x.date) > due + w && toDay(x.date) < nextDue - w))) status = 'doneLate';
       else if (t - due >= PROTOCOL.lateAfter) { status = 'late'; lateDays = t - due; }
-      items.push({ type, n: k, day: k * every, due: fromDay(due), status, lateDays, doneDate: match ? match.date : null });
-    }
+      items.push({ type, n: k, day: due - s0, due: fromDay(due), status, lateDays, doneDate: match ? match.date : null,
+        moved: !!(p.moves && p.moves[type] && p.moves[type][k]) });
+    });
   }
   return items.sort((a, b) => a.due.localeCompare(b.due) || (a.type === 'wire' ? -1 : 1));
+}
+
+/* ---------- سحب المواعيد ----------
+   عدد المواعيد ثابت. كل موعد إلو تاريخ أصلي (البداية + المدة × رقمو)،
+   إلا إذا انعدّل يدوياً — التعديلات محفوظة بـ p.moves = { wire: {رقم: تاريخ}, xray: {...} } */
+function typeEvery(type) { return type === 'wire' ? PROTOCOL.wireEvery : PROTOCOL.xrayEvery; }
+function origDue(p, type, n) { return addDays(p.startDate, n * typeEvery(type)); }
+function typeDues(p, type) {
+  const mv = (p.moves && p.moves[type]) || {}, out = [];
+  for (let k = 1; k * typeEvery(type) <= PROTOCOL.durationDays; k++) out.push(mv[k] || origDue(p, type, k));
+  return out;
+}
+/* تعديل موعد.
+   shift = اسحب المواعيد اللي بعدو من نفس النوع بنفس الفرق
+   shiftOther = اسحب كمان مواعيد النوع التاني اللي من تاريخو القديم وطالع
+   المواعيد المنجزة ما بتنسحب. بيرجّع { moves } أو { error: {type, n} } إذا الترتيب بيخرب */
+function moveAppointment(p, items, type, n, newDate, shift, shiftOther) {
+  const dues = { wire: typeDues(p, 'wire'), xray: typeDues(p, 'xray') };
+  const next = { wire: dues.wire.slice(), xray: dues.xray.slice() };
+  const old = dues[type][n - 1], delta = diffDays(newDate, old);
+  const done = (t, k) => items.some(i => i.type === t && i.n === k && (i.status === 'done' || i.status === 'doneLate'));
+  next[type][n - 1] = newDate;
+  for (const t of ['wire', 'xray']) {
+    const same = t === type;
+    if (same ? !shift : !shiftOther) continue;
+    dues[t].forEach((d, i) => {
+      if ((same ? i + 1 > n : d >= old) && !done(t, i + 1)) next[t][i] = addDays(d, delta);
+    });
+  }
+  for (const t of ['wire', 'xray']) {
+    for (let i = 0; i < next[t].length; i++) {
+      const prev = i ? next[t][i - 1] : p.startDate;
+      const changed = next[t][i] !== dues[t][i] || (i && next[t][i - 1] !== dues[t][i - 1]);
+      if (changed && next[t][i] <= prev) return { error: { type: t, n: i + 1 } };
+    }
+  }
+  const moves = { wire: {}, xray: {} };
+  for (const t of ['wire', 'xray']) next[t].forEach((d, i) => { if (d !== origDue(p, t, i + 1)) moves[t][i + 1] = d; });
+  return { moves };
+}
+/* مدة البحث الفعلية: 150 يوم، أو أطول إذا انسحب آخر موعد لبعد هيك */
+function researchDays(p) {
+  if (!p.startDate) return PROTOCOL.durationDays;
+  const last = [...typeDues(p, 'wire'), ...typeDues(p, 'xray')].sort().pop();
+  return Math.max(PROTOCOL.durationDays, diffDays(last, p.startDate));
+}
+
+/* ---------- الاستبيانات (مرضى البحث النشط) ---------- */
+const SURVEY_SLOTS = [
+  { d: 0, label: 'يوم الجلسة' },
+  { d: 1, label: 'بعد يوم' },
+  { d: 3, label: 'بعد 3 أيام' },
+  { d: 7, label: 'بعد أسبوع' }
+];
+const SURVEY_RECENT = 14; // الاستبيان الناقص بيضل ظاهر بقائمة "المطلوب" لهالعدد من الأيام
+const DEFAULT_SURVEY_TEMPLATE = 'مرحبا، اليوم كان عنا جلسة تبديل سلك، لا ننسى نعبي الاستبيانات بالتواريخ التالية:\n{التواريخ}';
+
+/* الجلسات اللي إلها استبيانات: جلسات تبديل السلك (أو أي جلسة مرفوع عليها صور) */
+function surveySessions(sessions, photos) {
+  return sortSessionsDesc(sessions.filter(s => s.wire || photos.some(f => f.sessionId === s.id)));
+}
+function surveySlots(session, photos, today) {
+  return SURVEY_SLOTS.map(sl => {
+    const due = addDays(session.date, sl.d);
+    const list = photos.filter(f => f.sessionId === session.id && f.slot === sl.d).sort((a, b) => a.createdAt - b.createdAt);
+    const status = list.length ? 'done' : due > today ? 'upcoming' : due === today ? 'today' : 'missing';
+    return { d: sl.d, label: sl.label, due, photos: list, status };
+  });
+}
+function surveyMessage(tpl, name, date) {
+  const dates = SURVEY_SLOTS.map(sl => '• ' + sl.label + ': ' + fmtDate(addDays(date, sl.d))).join('\n');
+  return tpl.split('{الاسم}').join(name).split('{التواريخ}').join(dates);
 }
 
 /* أزواج سلك + تصوير قريبين من بعض ولسا مو منجزين */
@@ -107,7 +180,7 @@ function protocolNextAfter(items, date) {
 }
 
 function protocolEnded(p, today) {
-  return p.category === 'active' && p.startDate && diffDays(today, p.startDate) >= PROTOCOL.durationDays;
+  return p.category === 'active' && p.startDate && diffDays(today, p.startDate) >= researchDays(p);
 }
 
 /* ---------- حالة المريض: التأخير ---------- */
