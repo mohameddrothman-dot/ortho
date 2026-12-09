@@ -1,12 +1,12 @@
 /* =========================================================
    app.js — واجهة التطبيق (الشاشات والأزرار)
    ========================================================= */
-const APP_VERSION = 'v7'; // نفس رقم VERSION بملف sw.js
+const APP_VERSION = 'v9'; // نفس رقم VERSION بملف sw.js
 const S = {
   patients: [], sessions: [], photos: [], // photos = معلومات صور الاستبيانات بدون الصور نفسها
   legacy: [], // مرضى الأقسام الملغاة (أرشيف / حالة نادرة) لحتى يتأكد الحذف
   askSurvey: null,
-  settings: { waTemplate: DEFAULT_WA_TEMPLATE, surveyTemplate: DEFAULT_SURVEY_TEMPLATE, lastBackup: null, firstUse: null },
+  settings: { waTemplate: DEFAULT_WA_TEMPLATE, surveyTemplate: DEFAULT_SURVEY_TEMPLATE, doctor: 'محمد', center: '', xrayTemplate: DEFAULT_XRAY_TEMPLATE, lastBackup: null, firstUse: null },
   researchFilter: 'active', groupFilter: '',
   stack: ['home'], undo: null
 };
@@ -111,9 +111,56 @@ async function load() {
   S.settings.waTemplate = await DB.getSetting('waTemplate', DEFAULT_WA_TEMPLATE);
   S.settings.surveyTemplate = await DB.getSetting('surveyTemplate', DEFAULT_SURVEY_TEMPLATE);
   S.settings.lastBackup = await DB.getSetting('lastBackup', null);
+  S.settings.center = await DB.getSetting('center', '');
+  S.settings.xrayTemplate = await DB.getSetting('xrayTemplate', DEFAULT_XRAY_TEMPLATE);
+  S.settings.recordsSince = await DB.getSetting('recordsSince', null);
+  if (!S.settings.recordsSince) { S.settings.recordsSince = { at: Date.now(), day: todayStr() }; await DB.setSetting('recordsSince', S.settings.recordsSince); }
   S.settings.firstUse = await DB.getSetting('firstUse', null);
   if (S.settings.waTemplate === OLD_WA_TEMPLATE) S.settings.waTemplate = DEFAULT_WA_TEMPLATE;
 }
+
+/* ---------- صور الأشعة: T0 عند التركيب، و Tf لما يصير البحث منتهي ---------- */
+const XRAYS = [{ id: 'scan', name: 'سكان داخل فموي', xray: false }, { id: 'pano', name: 'بانوراما' }, { id: 'ceph', name: 'سيفالومترية' }];
+function recSlot(p, m, title, due, wait) {
+  const r = (p.records || {})[m] || {};
+  return { id: m, title, due, wait, items: XRAYS.map(x => ({ k: m + '.' + x.id, name: x.name, xray: x.xray, date: r[x.id] || '' })) };
+}
+function recSlots(p) {
+  if (!isResearch(p)) return [];
+  return [recSlot(p, 'T0', 'T0 · عند التركيب', p.startDate || '', 'حط تاريخ بداية العلاج'),
+    recSlot(p, 'Tf', 'Tf · انتهاء البحث', p.category === 'finished' ? p.finishedAt || todayStr() : '', 'لما يصير بحث منتهي')];
+}
+function recPut(p, k, date) {
+  const [m, x] = k.split('.');
+  p.records = { ...(p.records || {}), [m]: { ...((p.records || {})[m] || {}), [x]: date } };
+  if (!date) delete p.records[m][x];
+}
+function recNewItems() { return XRAYS.map(x => ({ k: 'T0.' + x.id, name: x.name })); }
+
+/* زر لمرة وحدة: المرضى اللي كانوا موجودين قبل ميزة الأشعة. بيختفي لما ما يضل عندهن ناقص */
+function oldMissing() {
+  const since = S.settings.recordsSince;
+  return S.patients.filter(p => (p.createdAt || 0) < since.at)
+    .map(p => ({ p, items: recPending(p).filter(s => s.due <= since.day).flatMap(s => s.missing.map(i => ({ k: i.k, date: s.due }))) }))
+    .filter(x => x.items.length);
+}
+function viewOldRecords() {
+  const n = oldMissing().length;
+  return n ? '<div class="banner info"><div>صور مرضاك القدام موجودة عندك؟ علّمهن كلهن بكبسة وحدة (' + n + ' مريض).</div>' +
+    '<button class="btn small" onclick="App.markOldRecords()">علّمهن موجودين</button></div>' : '';
+}
+const OLD_RECORD_ACTIONS = {
+  async markOldRecords() {
+    const list = oldMissing(), count = list.reduce((n, x) => n + x.items.length, 0);
+    if (!await ask('رح تنعلّم ' + count + ' صورة عند ' + list.length + ' مريض إنها موجودة.\nإذا في مريض ناقصو صورة فعلاً، افتح صفحتو بعدين واكبس عالصورة وألغي التعليم.', 'علّمهن')) return;
+    for (const { p, items } of list) {
+      const np = { ...p };
+      for (const i of items) recPut(np, i.k, i.date);
+      await DB.put('patients', np);
+    }
+    await load(); toast('انعلّمت ✓'); render();
+  }
+};
 
 /* ---------- واتساب ---------- */
 function waMessage(p) {
@@ -195,6 +242,7 @@ function viewHome() {
     '<div id="qres"></div>' +
     '<h2>المتأخرين <span class="count">' + late.length + '</span></h2>' +
     (lateHtml ? '<div class="card list">' + lateHtml + '</div>' : emptyBox('ما في حدا متأخر 👌')) +
+    viewOldRecords() + viewMissingRecords() +
     '<h2>مواعيد هالأسبوع <small>(' + fmtShort(ws) + ' – ' + fmtShort(we) + ')</small></h2>' +
     (week ? '<p class="hint">👆 اكبس على الموعد لتغيّر تاريخو أو ساعتو.</p><div class="card list">' + week + '</div>' : emptyBox('ما في مواعيد هالأسبوع'));
 }
@@ -243,6 +291,8 @@ function viewPatient(id) {
     }
     h += viewProtocol(p, st.items, t);
   }
+
+  h += viewRecords(p);
 
   if (p.category === 'active' || S.photos.some(f => f.patientId === p.id)) {
     h += '<button class="btn block" onclick="go(\'survey/' + p.id + '\')">📋 استبيانات المريض</button>';
@@ -335,6 +385,7 @@ function viewPatientForm(id, cat) {
     '<div id="grp-wrap"><div class="lbl">المجموعة</div><div class="seg seg-3">' + grpBtns + '</div></div>' +
     '<label>تاريخ بداية العلاج<input name="startDate" type="date" value="' + esc(p.startDate) + '"' + (id ? '' : ' onchange="App.drawOld(this.form)"') + '></label>' +
     (id ? '' : '<div class="lbl">💵 كلفة العلاج الكاملة <small>(اختياري)</small></div>' + moneyInputs('cost', {})) +
+    (id ? '' : recNewChecks()) +
     (id ? '' : '<div id="old-box" hidden></div>') +
     '<label>ملاحظات عامة<textarea name="notes" rows="3">' + esc(p.notes) + '</textarea></label>' +
     '<button class="btn primary block" type="submit">حفظ</button></form>';
@@ -361,7 +412,7 @@ function viewSessionForm(pid, sid) {
       '<label class="check"><input type="checkbox" name="wire"' + (s.wire ? ' checked' : '') + ' onchange="App.nextLabel()"><span>تم تبديل السلك</span></label>' +
       '<label class="check"><input type="checkbox" name="xray"' + (s.xray ? ' checked' : '') + ' onchange="App.nextLabel()"><span>تم التصوير</span></label></div>';
   }
-  h += '<div class="lbl">💵 المدفوع بهالجلسة</div>' + moneyInputs('paid', s) +
+  h += recSessionChecks(pid) + '<div class="lbl">💵 المدفوع بهالجلسة</div>' + moneyInputs('paid', s) +
     '<div class="lbl">الموعد الجاي</div><div class="quick">' +
     (isActive ? '<button type="button" class="chip" data-q="0" onclick="App.quickNext(0)">حسب البروتوكول</button>' : '') +
     '<button type="button" class="chip" data-q="14" onclick="App.quickNext(14)">أسبوعين</button>' +
@@ -668,7 +719,7 @@ async function readBackup(file, onPhotos) {
 
 /* ---------- التراجع عن آخر تعديل (خطوة وحدة، صالحة ليوم) ---------- */
 const UNDO_LABELS = {
-  savePatient: 'حفظ المريض', deletePatient: 'حذف المريض', finishResearch: 'إنهاء البحث', saveSession: 'حفظ الجلسة', deleteSession: 'حذف الجلسة',
+  savePatient: 'حفظ المريض', deletePatient: 'حذف المريض', finishResearch: 'إنهاء البحث', setRecord: 'تعليم صورة أشعة', xraySent: 'طلب أشعة', markOldRecords: 'تعليم صور المرضى القدام', saveSession: 'حفظ الجلسة', deleteSession: 'حذف الجلسة',
   saveQuick: 'تسجيل موعد منجز', saveFollowUp: 'موعد بعد الانتهاء', saveMove: 'تعديل موعد', resetMoves: 'ترجيع المواعيد', applyAppt: 'تغيير الموعد',
   saveCost: 'حفظ الكلفة', addPhotos: 'رفع صورة', removePhoto: 'حذف صورة', deleteDemo: 'حذف البيانات التجريبية', addDemo: 'إضافة البيانات التجريبية'
 };
@@ -707,6 +758,7 @@ function showUndoPill() {
 const SET_PAGES = {
   wa: { title: 'رسالة تذكير الموعد', icon: '💬', group: 'الرسائل', sub: () => 'نص رسالة الواتساب' },
   survey: { title: 'رسالة الاستبيانات', icon: '📋', group: 'الرسائل', sub: () => 'بتنبعت بعد تبديل السلك' },
+  xray: { title: 'رسالة طلب الأشعة', icon: '🩻', group: 'الرسائل', sub: () => S.settings.center || 'مركز الأشعة ونص الرسالة' },
   look: { title: 'المظهر وزر التراجع', icon: '🎨', group: 'الشكل', sub: () => (document.documentElement.dataset.theme === 'dark' ? 'وضع ليلي' : 'وضع نهاري') },
   backup: { title: 'النسخ الاحتياطي', icon: '💾', group: 'البيانات', sub: () => 'آخر نسخة: ' + (S.settings.lastBackup ? fmtDate(S.settings.lastBackup.slice(0, 10)) : 'ولا مرة') },
   demo: { title: 'البيانات التجريبية', icon: '🧪', group: 'البيانات', sub: () => { const n = S.patients.filter(p => p.demo).length; return n ? n + ' مرضى تجريبيين' : 'ما في'; } },
@@ -733,6 +785,7 @@ function viewSetting(key) {
     '<textarea id="sv-tpl" rows="6">' + esc(S.settings.surveyTemplate) + '</textarea>' +
     '<div class="btn-row"><button class="btn primary" onclick="App.saveSurveyTemplate()">حفظ</button>' +
     '<button class="btn" onclick="App.resetSurveyTemplate()">النص الافتراضي</button></div></div>';
+  if (key === 'xray') return xraySettingsCard();
   if (key === 'look') return '<div class="card form"><h3>الوضع الليلي</h3>' +
     '<label class="check"><input type="checkbox"' + (document.documentElement.dataset.theme === 'dark' ? ' checked' : '') + ' onchange="App.toggleTheme()"><span>ألوان غامقة</span></label></div>' +
     '<div class="card form"><h3>زر التراجع</h3>' +
@@ -908,6 +961,7 @@ const App = {
       if (r.error) return tell(r.error);
       past = r.sessions;
     }
+    if (!id) for (const k of f.getAll('rec')) recPut(p, k, p.startDate && p.startDate < todayStr() ? p.startDate : todayStr());
     await DB.put('patients', p);
     for (const s of past) await DB.put('sessions', s);
     await load();
@@ -924,7 +978,7 @@ const App = {
   },
   async finishResearch(id) {
     const p = getPatient(id);
-    if (!await ask('تحويل "' + p.name + '" لـ "بحث منتهي"؟ رح توقف حسابات المواعيد إلو.')) return;
+    if (!await ask('تحويل "' + p.name + '" لـ "بحث منتهي"؟ رح توقف حسابات المواعيد إلو، وبتصير صور Tf مطلوبة.')) return;
     await DB.put('patients', { ...p, category: 'finished', finishedAt: todayStr() }); await load();
     toast('صار بحث منتهي'); render();
     offerFollowUp(id);
@@ -1055,7 +1109,10 @@ const App = {
     if (p.demo) s.demo = true;
     const target = targetDate(e.target), time = f.get('nextTime') || '';
     await DB.put('sessions', s);
-    if (target && time !== apptTime(p, target)) await DB.put('patients', { ...p, times: setApptTime(p.times, target, time) });
+    const np = { ...p };
+    for (const k of f.getAll('rec')) recPut(np, k, s.date);
+    if (target && time !== apptTime(p, target)) np.times = setApptTime(p.times, target, time);
+    if (np.records !== p.records || np.times !== p.times) await DB.put('patients', np);
     await load();
     if (p.category === 'active' && s.wire && !(old && old.wire) && s.date === todayStr()) S.askSurvey = { pid, sid: s.id };
     toast('انحفظت الجلسة ✓'); goBack();
@@ -1079,7 +1136,7 @@ const App = {
   async exportBackup() {
     const data = { app: 'ortho-followup', version: 2, exportedAt: new Date().toISOString(),
       patients: S.patients.concat(S.legacy), sessions: S.sessions,
-      settings: { waTemplate: S.settings.waTemplate, surveyTemplate: S.settings.surveyTemplate } };
+      settings: { waTemplate: S.settings.waTemplate, surveyTemplate: S.settings.surveyTemplate, center: S.settings.center, xrayTemplate: S.settings.xrayTemplate } };
     if (S.photos.length) toast('عم جهّز النسخة…');
     const parts = [JSON.stringify(data).slice(0, -1) + ',"photos":[\n'];
     let first = true;
@@ -1126,7 +1183,7 @@ const App = {
       await DB.replaceAll(data.patients, data.sessions, dropIds);
       added.length = 0;
       const st = data.settings || {};
-      for (const k of ['waTemplate', 'surveyTemplate']) if (st[k]) await DB.setSetting(k, st[k]);
+      for (const k of ['waTemplate', 'surveyTemplate', 'center', 'xrayTemplate']) if (st[k]) await DB.setSetting(k, st[k]);
       await DB.setSetting('lastBackup', new Date().toISOString());
       S.undo = null; await DB.setSetting('undo', null); // لقطة قديمة ما بتنفع بعد الاستيراد
       await load(); await cleanPhotos(); toast('رجعت البيانات ✓'); render(); offerLegacy();
@@ -1417,4 +1474,5 @@ async function start() {
 }
 
 if ('serviceWorker' in navigator) window.addEventListener('load', () => navigator.serviceWorker.register('sw.js').catch(() => {}));
+Object.assign(App, RECORD_ACTIONS, OLD_RECORD_ACTIONS);
 start();
