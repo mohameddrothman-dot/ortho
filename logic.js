@@ -13,12 +13,12 @@ const PROTOCOL = {
 
 const CATEGORIES = {
   active:   'بحث نشط',
-  finished: 'بحث منتهي',
-  archive:  'أرشيف',
-  rare:     'حالة نادرة'
+  finished: 'بحث منتهي'
 };
 
-const DEFAULT_WA_TEMPLATE = 'مرحباً {الاسم}، بذكّرك بموعدك بقسم التقويم بتاريخ {الموعد}. د. محمد';
+const DEFAULT_WA_TEMPLATE = 'مرحباً {الاسم}، بذكّرك بموعدك بقسم التقويم بتاريخ {الموعد} الساعة {الوقت}. د. محمد';
+/* النص الافتراضي القديم (بدون ساعة): اللي حافظو متل ما هو بيتحدّث */
+const OLD_WA_TEMPLATE = 'مرحباً {الاسم}، بذكّرك بموعدك بقسم التقويم بتاريخ {الموعد}. د. محمد';
 
 /* ---------- أدوات التواريخ (كل التواريخ نصوص بصيغة YYYY-MM-DD) ---------- */
 const DAY_NAMES = ['الأحد', 'الاثنين', 'الثلاثاء', 'الأربعاء', 'الخميس', 'الجمعة', 'السبت'];
@@ -63,7 +63,7 @@ function sortSessionsDesc(list) {
 function nextAppointment(sessions) {
   const last = sortSessionsDesc(sessions)[0];
   if (!last || !last.nextDate) return null;
-  return { date: last.nextDate, important: !!last.important, fromSession: last.id };
+  return { date: last.nextDate, fromSession: last.id };
 }
 
 /* ---------- مواعيد البروتوكول (بحث نشط بس) ---------- */
@@ -91,6 +91,9 @@ function protocolItems(p, sessions, today) {
 /* ---------- سحب المواعيد ----------
    عدد المواعيد ثابت. كل موعد إلو تاريخ أصلي (البداية + المدة × رقمو)،
    إلا إذا انعدّل يدوياً — التعديلات محفوظة بـ p.moves = { wire: {رقم: تاريخ}, xray: {...} } */
+function itemName(type) { return type === 'wire' ? 'تبديل سلك' : 'تصوير'; }
+function itemLabel(i) { return itemName(i.type) + ' ' + i.n; }
+function allDues(p) { return [...typeDues(p, 'wire'), ...typeDues(p, 'xray')]; }
 function typeEvery(type) { return type === 'wire' ? PROTOCOL.wireEvery : PROTOCOL.xrayEvery; }
 function origDue(p, type, n) { return addDays(p.startDate, n * typeEvery(type)); }
 function typeDues(p, type) {
@@ -186,7 +189,6 @@ function protocolEnded(p, today) {
 /* ---------- حالة المريض: التأخير ---------- */
 function patientStatus(p, sessions, today) {
   const res = { lateReasons: [], maxLate: 0, lateGroup: 0, next: null, items: [] };
-  if (p.category === 'archive') return res; // الأرشيف: ما في حساب مواعيد
   res.next = nextAppointment(sessions);
 
   if (p.category === 'active') {
@@ -195,7 +197,7 @@ function patientStatus(p, sessions, today) {
     if (!res.next) {
       const last = sortSessionsDesc(sessions)[0];
       const auto = protocolNextAfter(res.items.filter(i => i.status === 'upcoming'), last ? last.date : null);
-      if (auto) res.next = { date: auto.due, important: true, auto: true, label: (auto.type === 'wire' ? 'تبديل سلك ' : 'تصوير ') + auto.n };
+      if (auto) res.next = { date: auto.due, auto: true, label: itemLabel(auto) };
     }
     const nextLate = res.next ? diffDays(today, res.next.date) : -1;
     for (const i of res.items) if (i.status === 'late') {
@@ -207,10 +209,10 @@ function patientStatus(p, sessions, today) {
       res.maxLate = Math.max(res.maxLate, nextLate);
     }
     if (res.lateReasons.length) res.lateGroup = 1;
-  } else { // حالة نادرة أو بحث منتهي: بيطلع بالمتأخرين بس إذا الموعد "مهم"
+  } else { // بحث منتهي: بيطلع بالمتأخرين إذا فات موعدو
     const nextLate = res.next ? diffDays(today, res.next.date) : -1;
-    if (res.next && res.next.important && nextLate >= PROTOCOL.lateAfter) {
-      res.lateReasons.push('فات موعد مهم (' + fmtShort(res.next.date) + ') ' + daysTxt(nextLate));
+    if (res.next && nextLate >= PROTOCOL.lateAfter) {
+      res.lateReasons.push('فات الموعد (' + fmtShort(res.next.date) + ') ' + daysTxt(nextLate));
       res.maxLate = nextLate;
       res.lateGroup = 2;
     }
@@ -242,8 +244,10 @@ function waLink(phone, message) {
   if (!num) return null;
   return 'https://wa.me/' + num + '?text=' + encodeURIComponent(message);
 }
-function fillTemplate(tpl, name, dateTxt) {
-  return tpl.split('{الاسم}').join(name).split('{الموعد}').join(dateTxt);
+function fillTemplate(tpl, name, dateTxt, timeTxt) {
+  if (!timeTxt) tpl = tpl.replace(/\s*(بال|ال)?ساعة\s*\{الوقت\}/, ''); // موعد بدون ساعة: منشيل "الساعة"
+  else if (!tpl.includes('{الوقت}')) dateTxt += ' الساعة ' + timeTxt;  // نص معدّل ما فيه {الوقت}: الساعة بتلحق التاريخ
+  return tpl.split('{الاسم}').join(name).split('{الموعد}').join(dateTxt).split('{الوقت}').join(timeTxt || '');
 }
 
 /* ---------- بحث بالاسم (بيتجاهل الهمزات والتشكيل) ---------- */
@@ -252,4 +256,55 @@ function normalizeArabic(s) {
     .replace(/[ً-ْـ]/g, '')
     .replace(/[أإآٱ]/g, 'ا').replace(/ة/g, 'ه').replace(/ى/g, 'ي').replace(/ؤ/g, 'و').replace(/ئ/g, 'ي')
     .trim();
+}
+
+/* ---------- ساعة الموعد ----------
+   محفوظة على المريض حسب التاريخ: p.times = { 'YYYY-MM-DD': 'HH:MM' } */
+const HOURS = [8, 9, 10, 11, 12, 13, 14, 15, 16];
+const MINUTES = ['00', '15', '30', '45'];
+function fmtTime(t) {
+  if (!t) return '';
+  const [h, m] = t.split(':').map(Number);
+  const part = h < 12 ? 'صباحاً' : h < 17 ? 'بعد الظهر' : 'مساءً';
+  return (h % 12 || 12) + ':' + pad2(m) + ' ' + part;
+}
+function hourLabel(h) { return (h % 12 || 12) + (h < 12 ? ' ص' : ' م'); }
+function apptTime(p, date) { return (p && p.times && p.times[date]) || ''; }
+function setApptTime(times, date, time) {
+  const out = { ...(times || {}) };
+  if (time) out[date] = time; else delete out[date];
+  return out;
+}
+/* لما تنسحب المواعيد، ساعاتها بتنسحب معها */
+function shiftTimes(times, oldDates, newDates) {
+  const out = { ...(times || {}) }, moved = [];
+  oldDates.forEach((d, i) => {
+    if (d === newDates[i] || !(times || {})[d]) return;
+    moved.push([newDates[i], times[d]]);
+    if (!newDates.includes(d)) delete out[d];
+  });
+  moved.forEach(([d, t]) => { out[d] = t; });
+  return out;
+}
+
+/* ---------- المدفوعات ----------
+   كل جلسة: session.paidSYP و session.paidUSD · كلفة العلاج: patient.costSYP و patient.costUSD */
+const CURRENCIES = [['SYP', 'ل.س', 'ليرة سورية'], ['USD', '$', 'دولار']];
+/* "١٥٠,٠٠٠" ← 150000 · الفاضي 0 · الغلط null */
+function parseMoney(txt) {
+  const s = String(txt || '').replace(/[٠-٩]/g, c => '٠١٢٣٤٥٦٧٨٩'.indexOf(c)).replace(/٫/g, '.').replace(/[\s,،٬]/g, '');
+  if (!s) return 0;
+  return /^\d+(\.\d{1,2})?$/.test(s) ? Number(s) : null;
+}
+function fmtMoney(n, cur) { return n.toLocaleString('en-US') + '\u00a0' + (cur === 'USD' ? '$' : 'ل.س'); }
+function paidTotals(sessions) {
+  const sum = cur => Math.round(sessions.reduce((n, s) => n + (s['paid' + cur] || 0), 0) * 100) / 100;
+  return { SYP: sum('SYP'), USD: sum('USD') };
+}
+function moneyText(o) { return CURRENCIES.filter(([c]) => o[c]).map(([c]) => fmtMoney(o[c], c)).join(' + '); }
+/* الباقي لكل عملة لحالها، وبس للعملة اللي إلها كلفة */
+function remaining(p, paid) {
+  const out = {};
+  for (const [c] of CURRENCIES) if (p['cost' + c]) out[c] = Math.round((p['cost' + c] - paid[c]) * 100) / 100;
+  return out;
 }

@@ -20,9 +20,8 @@ const DB = (() => {
         if (!d.objectStoreNames.contains('photoData')) d.createObjectStore('photoData', { keyPath: 'id' });
       };
       // نسخة قديمة مفتوحة بمكان تاني: بدل شاشة فاضية، منقلّو شو يعمل (وبس تتسكّر بيكمّل لحالو)
-      // (منستعمل مهلة كمان لأن onblocked ما بينطلق إذا في طلب تاني ناطر قبلنا)
       const stuck = () => {
-        document.getElementById('main').innerHTML = '<div class="banner warn">في نسخة قديمة من التطبيق مفتوحة. سكّر كل صفحاتو (والتطبيق من قائمة التطبيقات المفتوحة) وارجع افتحو. وإذا ضلت هالرسالة، طفي الموبايل وشغّلو. بياناتك ما راحت.</div>';
+        document.getElementById('main').innerHTML = '<div class="banner warn">في نسخة قديمة من التطبيق مفتوحة. سكّر كل صفحاتو (والتطبيق من قائمة التطبيقات المفتوحة) وارجع افتحو. بياناتك ما راحت.</div>';
       };
       const timer = setTimeout(stuck, 4000);
       r.onblocked = stuck;
@@ -52,15 +51,15 @@ const DB = (() => {
     put: (store, obj) => run(store, 'readwrite', t => t.objectStore(store).put(obj)),
     remove: (store, id) => run(store, 'readwrite', t => t.objectStore(store).delete(id)),
 
-    /* حذف مريض مع كل جلساته وصوره */
-    removePatient: (id, sessionIds, photoIds) => run(['patients', 'sessions', 'photos', 'photoData'], 'readwrite', t => {
+    /* الحذف بيشيل معلومات الصورة بس، والصورة نفسها بتضل لحتى ما يعود "التراجع" ممكن (gcPhotoData) */
+    removePatient: (id, sessionIds, photoIds) => run(['patients', 'sessions', 'photos'], 'readwrite', t => {
       t.objectStore('patients').delete(id);
       sessionIds.forEach(s => t.objectStore('sessions').delete(s));
-      photoIds.forEach(f => { t.objectStore('photos').delete(f); t.objectStore('photoData').delete(f); });
+      (photoIds || []).forEach(f => t.objectStore('photos').delete(f));
     }),
-    removeSession: (id, photoIds) => run(['sessions', 'photos', 'photoData'], 'readwrite', t => {
+    removeSession: (id, photoIds) => run(['sessions', 'photos'], 'readwrite', t => {
       t.objectStore('sessions').delete(id);
-      photoIds.forEach(f => { t.objectStore('photos').delete(f); t.objectStore('photoData').delete(f); });
+      (photoIds || []).forEach(f => t.objectStore('photos').delete(f));
     }),
 
     /* صور الاستبيانات */
@@ -68,22 +67,11 @@ const DB = (() => {
       t.objectStore('photos').put(meta);
       t.objectStore('photoData').put({ id: meta.id, data });
     }),
-    removePhoto: id => run(['photos', 'photoData'], 'readwrite', t => {
-      t.objectStore('photos').delete(id);
-      t.objectStore('photoData').delete(id);
-    }),
+    removePhoto: id => run('photos', 'readwrite', t => { t.objectStore('photos').delete(id); }),
     async getPhotoData(id) {
       const r = await run('photoData', 'readonly', t => t.objectStore('photoData').get(id));
       return r ? r.data : null;
     },
-
-    async getSetting(key, def) {
-      const r = await run('settings', 'readonly', t => t.objectStore('settings').get(key));
-      return r ? r.value : def;
-    },
-    setSetting: (key, value) => run('settings', 'readwrite', t => t.objectStore('settings').put({ key, value })),
-
-    /* دفعة صور من نسخة احتياطية */
     putPhotos: list => run(['photos', 'photoData'], 'readwrite', t => {
       list.forEach(({ data, ...meta }) => {
         t.objectStore('photos').put(meta);
@@ -93,15 +81,37 @@ const DB = (() => {
     removePhotos: ids => run(['photos', 'photoData'], 'readwrite', t => {
       ids.forEach(id => { t.objectStore('photos').delete(id); t.objectStore('photoData').delete(id); });
     }),
+    /* مسح الصور اللي ما إلها معلومات، إلا اللي بدنا ياها للتراجع */
+    gcPhotoData: keep => run(['photos', 'photoData'], 'readwrite', t => {
+      const used = t.objectStore('photos').getAllKeys();
+      used.onsuccess = () => {
+        const live = new Set(used.result), all = t.objectStore('photoData').getAllKeys();
+        all.onsuccess = () => all.result.forEach(id => { if (!live.has(id) && !keep.has(id)) t.objectStore('photoData').delete(id); });
+      };
+    }),
 
-    /* استبدال المرضى والجلسات بمحتوى النسخة الاحتياطية، وحذف الصور اللي مو بالنسخة (dropIds)،
-       بعملية وحدة: يا بتنجح كلها يا ما بيتغيّر شي. */
+    async getSetting(key, def) {
+      const r = await run('settings', 'readonly', t => t.objectStore('settings').get(key));
+      return r ? r.value : def;
+    },
+    setSetting: (key, value) => run('settings', 'readwrite', t => t.objectStore('settings').put({ key, value })),
+
+    /* استبدال المرضى والجلسات (للاستيراد)، وحذف الصور اللي مو بالنسخة، بعملية وحدة */
     replaceAll: (patients, sessions, dropIds) => run(['patients', 'sessions', 'photos', 'photoData'], 'readwrite', t => {
       const ps = t.objectStore('patients'), ss = t.objectStore('sessions');
       ps.clear(); ss.clear();
       patients.forEach(p => ps.put(p));
       sessions.forEach(s => ss.put(s));
-      dropIds.forEach(id => { t.objectStore('photos').delete(id); t.objectStore('photoData').delete(id); });
+      (dropIds || []).forEach(id => { t.objectStore('photos').delete(id); t.objectStore('photoData').delete(id); });
+    }),
+
+    /* التراجع: بيرجّع المرضى والجلسات ومعلومات الصور متل ما كانوا */
+    restore: (patients, sessions, photos) => run(['patients', 'sessions', 'photos'], 'readwrite', t => {
+      const ps = t.objectStore('patients'), ss = t.objectStore('sessions'), ph = t.objectStore('photos');
+      ps.clear(); ss.clear(); ph.clear();
+      patients.forEach(p => ps.put(p));
+      sessions.forEach(s => ss.put(s));
+      photos.forEach(f => ph.put(f));
     })
   };
 })();

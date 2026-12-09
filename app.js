@@ -1,12 +1,14 @@
 /* =========================================================
    app.js — واجهة التطبيق (الشاشات والأزرار)
    ========================================================= */
+const APP_VERSION = 'v7'; // نفس رقم VERSION بملف sw.js
 const S = {
   patients: [], sessions: [], photos: [], // photos = معلومات صور الاستبيانات بدون الصور نفسها
+  legacy: [], // مرضى الأقسام الملغاة (أرشيف / حالة نادرة) لحتى يتأكد الحذف
+  askSurvey: null,
   settings: { waTemplate: DEFAULT_WA_TEMPLATE, surveyTemplate: DEFAULT_SURVEY_TEMPLATE, lastBackup: null, firstUse: null },
-  askSurvey: null, // بعد تسجيل تبديل سلك: اعرض رسالة الاستبيانات
   researchFilter: 'active', groupFilter: '',
-  navCount: 0
+  stack: ['home'], undo: null
 };
 
 /* ---------- أيقونات ---------- */
@@ -38,23 +40,85 @@ function toast(msg) {
   const t = $('#toast'); t.textContent = msg; t.classList.add('show');
   clearTimeout(toast._t); toast._t = setTimeout(() => t.classList.remove('show'), 2500);
 }
-function go(hash) { location.hash = '#/' + hash; }
-function goBackOr(hash) { if (S.navCount > 0) history.back(); else location.replace('#/' + hash); }
+/* نوافذ التأكيد والتنبيه جوّا البرنامج: متصفحات كتير (ومعاينة الكمبيوتر) بتمنع confirm/alert */
+function ask(msg, okText) { return dialogMsg(msg, okText || 'تأكيد', true); }
+function tell(msg) { return dialogMsg(msg, 'تمام', false); }
+function dialogMsg(msg, okText, withCancel) {
+  return new Promise(resolve => {
+    const dlg = document.createElement('dialog'); dlg.className = 'sheet';
+    dlg.innerHTML = '<div class="form"><p class="ask-msg">' + nl2br(msg) + '</p>' +
+      '<div class="btn-row"><button type="button" class="btn primary" data-v="1">' + esc(okText) + '</button>' +
+      (withCancel ? '<button type="button" class="btn" data-v="0">إلغاء</button>' : '') + '</div></div>';
+    let out = false;
+    const done = v => { if (out) return; out = true; dlg.close(); dlg.remove(); resolve(v); };
+    dlg.addEventListener('click', e => { const b = e.target.closest('button[data-v]'); if (b) done(b.dataset.v === '1'); });
+    dlg.addEventListener('cancel', () => done(false));
+    document.body.appendChild(dlg); dlg.showModal();
+  });
+}
+
+/* ---------- التنقّل وزر الرجوع ----------
+   سجل المتصفح فيه مدخلين بس (أساس + "حارس")، والطريق الحقيقي محفوظ بـ S.stack.
+   زر الرجوع بيرجع خطوة وحدة، وبالرئيسية كبسة تانية بتطلّع من البرنامج. */
+const TABS = ['home', 'research', 'surveys', 'payments', 'settings'];
+function showRoute(route) {
+  if (history.state && history.state.guard) history.replaceState({ guard: 1 }, '', '#/' + route);
+  else history.pushState({ guard: 1 }, '', '#/' + route); // رجّع الحارس إذا كان ناقص
+  render(); window.scrollTo(0, 0);
+}
+function go(route) {
+  if (TABS.includes(route)) S.stack = route === 'home' ? ['home'] : ['home', route]; // التبويبات بتبلّش من جديد
+  else if (S.stack[S.stack.length - 1] !== route) S.stack.push(route);
+  showRoute(route);
+}
+function replaceRoute(route) { S.stack[S.stack.length - 1] = route; showRoute(route); }
+function goBack() {
+  if (S.stack.length > 1) S.stack.pop();
+  showRoute(S.stack[S.stack.length - 1]);
+}
+function onSystemBack() {
+  if (S.stack.length > 1) {
+    S.stack.pop();
+    history.pushState({ guard: 1 }, '', '#/' + S.stack[S.stack.length - 1]);
+    render(); window.scrollTo(0, 0);
+    return;
+  }
+  // بالرئيسية: كبسة تانية خلال ثانيتين بتطلّع من البرنامج
+  if (location.hash !== '#/home') history.replaceState(null, '', '#/home');
+  render();
+  toast('اكبس رجوع مرة تانية للخروج');
+  clearTimeout(onSystemBack._t);
+  onSystemBack._t = setTimeout(() => { if (!(history.state && history.state.guard)) history.pushState({ guard: 1 }, '', '#/home'); }, 2000);
+}
+function startNav() {
+  const first = location.hash.replace(/^#\/?/, '') || 'home';
+  S.stack = first === 'home' ? ['home'] : ['home', first];
+  if (!(history.state && history.state.guard)) history.replaceState(null, '', '#/home');
+  window.addEventListener('popstate', onSystemBack);
+  document.addEventListener('click', e => {
+    const a = e.target.closest('a[href^="#/"]');
+    if (a) { e.preventDefault(); go(a.getAttribute('href').slice(2)); }
+  });
+  showRoute(first);
+}
 
 async function load() {
-  S.patients = await DB.getAll('patients');
+  const all = await DB.getAll('patients');
+  S.patients = all.filter(isResearch);
+  S.legacy = all.filter(p => !isResearch(p));
   S.sessions = await DB.getAll('sessions');
   S.photos = await DB.getAll('photos');
   S.settings.waTemplate = await DB.getSetting('waTemplate', DEFAULT_WA_TEMPLATE);
   S.settings.surveyTemplate = await DB.getSetting('surveyTemplate', DEFAULT_SURVEY_TEMPLATE);
   S.settings.lastBackup = await DB.getSetting('lastBackup', null);
   S.settings.firstUse = await DB.getSetting('firstUse', null);
+  if (S.settings.waTemplate === OLD_WA_TEMPLATE) S.settings.waTemplate = DEFAULT_WA_TEMPLATE;
 }
 
 /* ---------- واتساب ---------- */
 function waMessage(p) {
   const d = upcomingDate(p, sessionsOf(p.id), todayStr());
-  return fillTemplate(S.settings.waTemplate, p.name, d ? fmtDate(d) : '(حدد الموعد)');
+  return fillTemplate(S.settings.waTemplate, p.name, d ? fmtDate(d) : '(حدد الموعد)', d ? fmtTime(apptTime(p, d)) : '');
 }
 function waButton(p, big) {
   const link = p.phone ? waLink(p.phone, waMessage(p)) : null;
@@ -69,7 +133,7 @@ function patientRow(p, reasons) {
   if (isResearch(p) && p.group) sub.push('<b class="grp grp-' + esc(p.group) + '">' + esc(p.group) + '</b>');
   if (p.category === 'active' && p.startDate) sub.push('يوم ' + Math.max(0, diffDays(t, p.startDate)) + ' من ' + researchDays(p));
   if (p.category === 'finished') sub.push('بحث منتهي');
-  if (st.next && !st.lateGroup && st.next.date >= t) sub.push('الجاي: ' + fmtShort(st.next.date) + (st.next.important ? ' ❗' : ''));
+  if (st.next && !st.lateGroup && st.next.date >= t) sub.push('الجاي: ' + fmtShort(st.next.date) + (apptTime(p, st.next.date) ? ' 🕑 ' + fmtTime(apptTime(p, st.next.date)) : ''));
   const late = st.lateGroup ? '<span class="badge late">متأخر ' + daysTxt(st.maxLate) + '</span>' : '';
   const reasonsHtml = reasons && st.lateReasons.length ? '<div class="reasons">' + st.lateReasons.map(esc).join(' • ') + '</div>' : '';
   return '<div class="row" onclick="go(\'patient/' + p.id + '\')">' +
@@ -78,7 +142,7 @@ function patientRow(p, reasons) {
     waButton(p) + '</div>';
 }
 function emptyBox(txt) { return '<div class="empty">' + txt + '</div>'; }
-function fab(cat) { return '<button class="fab" onclick="go(\'new/' + cat + '\')">' + I.plus + '<span>مريض جديد</span></button>'; }
+function fab() { return '<button class="fab" onclick="go(\'new/active\')">' + I.plus + '<span>مريض جديد</span></button>'; }
 function backupBanner() {
   const real = S.patients.filter(p => !p.demo).length;
   if (!real) return '';
@@ -96,17 +160,17 @@ function viewHome() {
   // مواعيد هالأسبوع
   const entries = {};
   for (const p of S.patients) {
-    if (p.category === 'archive') continue;
     const st = statusOf(p);
     const add = (date, label) => {
       if (date < ws || date > we) return;
       const k = date + '|' + p.id;
       (entries[k] = entries[k] || { date, p, labels: [] }).labels.push(label);
     };
-    if (st.next && !st.next.auto) add(st.next.date, 'موعد' + (st.next.important ? ' مهم' : ''));
+    if (st.next && !st.next.auto) add(st.next.date, 'موعد');
     for (const i of st.items) if (i.status === 'upcoming' || i.status === 'late') add(i.due, (i.type === 'wire' ? 'سلك ' : 'تصوير ') + i.n);
   }
-  const list = Object.values(entries).sort((a, b) => a.date.localeCompare(b.date) || a.p.name.localeCompare(b.p.name, 'ar'));
+  const list = Object.values(entries).sort((a, b) => a.date.localeCompare(b.date) ||
+    (apptTime(a.p, a.date) || '99').localeCompare(apptTime(b.p, b.date) || '99') || a.p.name.localeCompare(b.p.name, 'ar'));
   let week = '', lastDate = '';
   for (const e of list) {
     if (e.date !== lastDate) {
@@ -114,15 +178,16 @@ function viewHome() {
       const rel = e.date === t ? ' <span class="badge today">اليوم</span>' : e.date < t ? ' <span class="badge muted">فات</span>' : '';
       week += '<div class="day-head">' + fmtDate(e.date) + rel + '</div>';
     }
-    week += '<div class="row" onclick="go(\'patient/' + e.p.id + '\')"><div class="row-main"><div class="row-title">' + esc(e.p.name) + '</div>' +
-      '<div class="row-sub">' + e.labels.map(l => '<span class="tag">' + esc(l) + '</span>').join(' ') + '</div></div>' + waButton(e.p) + '</div>';
+    const time = apptTime(e.p, e.date);
+    week += '<div class="row" onclick="App.openAppt(\'' + e.p.id + '\',\'' + e.date + '\')"><div class="row-main"><div class="row-title">' + esc(e.p.name) + '</div>' +
+      '<div class="row-sub">' + (time ? '<b class="appt-time">🕑 ' + fmtTime(time) + '</b> ' : '') + e.labels.map(l => '<span class="tag">' + esc(l) + '</span>').join(' ') + '</div></div>' + waButton(e.p) + '</div>';
   }
   // المتأخرين
   const late = S.patients.map(p => ({ p, st: statusOf(p) })).filter(x => x.st.lateGroup)
     .sort((a, b) => a.st.lateGroup - b.st.lateGroup || b.st.maxLate - a.st.maxLate);
   let lateHtml = '', g = 0;
   for (const x of late) {
-    if (x.st.lateGroup !== g) { g = x.st.lateGroup; lateHtml += '<div class="day-head">' + (g === 1 ? 'مرضى البحث النشطين' : 'مواعيد مهمة') + '</div>'; }
+    if (x.st.lateGroup !== g) { g = x.st.lateGroup; lateHtml += '<div class="day-head">' + (g === 1 ? 'مرضى البحث النشطين' : 'بحث منتهي — موعد فات') + '</div>'; }
     lateHtml += patientRow(x.p, true);
   }
   return backupBanner() +
@@ -131,7 +196,7 @@ function viewHome() {
     '<h2>المتأخرين <span class="count">' + late.length + '</span></h2>' +
     (lateHtml ? '<div class="card list">' + lateHtml + '</div>' : emptyBox('ما في حدا متأخر 👌')) +
     '<h2>مواعيد هالأسبوع <small>(' + fmtShort(ws) + ' – ' + fmtShort(we) + ')</small></h2>' +
-    (week ? '<div class="card list">' + week + '</div>' : emptyBox('ما في مواعيد هالأسبوع'));
+    (week ? '<p class="hint">👆 اكبس على الموعد لتغيّر تاريخو أو ساعتو.</p><div class="card list">' + week + '</div>' : emptyBox('ما في مواعيد هالأسبوع'));
 }
 
 /* ---------- القوائم ---------- */
@@ -148,13 +213,8 @@ function viewResearch() {
   return '<div class="chips">' + chip('active', 'نشط (' + nA + ')', f, 'setFilter') + chip('finished', 'منتهي (' + nF + ')', f, 'setFilter') + chip('all', 'الكل', f, 'setFilter') + '</div>' +
     '<div class="chips">' + chip('', 'كل المجموعات', g, 'setGroup') + chip('A', 'A', g, 'setGroup') + chip('B', 'B', g, 'setGroup') + chip('C', 'C', g, 'setGroup') + '</div>' +
     (arr.length ? '<div class="card list">' + sortForList(arr).map(p => patientRow(p, false)).join('') + '</div>' : emptyBox('ما في مرضى هون')) +
-    fab('active');
+    fab();
 }
-function viewCategory(cat) {
-  const arr = S.patients.filter(p => p.category === cat);
-  return (arr.length ? '<div class="card list">' + sortForList(arr).map(p => patientRow(p, cat === 'rare')).join('') + '</div>' : emptyBox('ما في مرضى هون')) + fab(cat);
-}
-
 /* ---------- صفحة المريض ---------- */
 function viewPatient(id) {
   const p = getPatient(id);
@@ -176,7 +236,7 @@ function viewPatient(id) {
   if (st.lateReasons.length) h += '<div class="banner danger">' + I.alert + '<div><b>متأخر:</b> ' + st.lateReasons.map(esc).join(' • ') + '</div></div>';
 
   if (p.category === 'active') {
-    if (protocolEnded(p, t)) h += '<div class="banner ok"><div><b>خلصت مدة البحث (' + PROTOCOL.durationDays + ' يوم).</b> بدك تحوّل المريض لـ "بحث منتهي"؟</div>' +
+    if (protocolEnded(p, t)) h += '<div class="banner ok"><div><b>خلصت مدة البحث (' + researchDays(p) + ' يوم).</b> بدك تحوّل المريض لـ "بحث منتهي"؟</div>' +
       '<button class="btn small" onclick="App.finishResearch(\'' + p.id + '\')">تحويل</button></div>';
     for (const c of combineWarnings(st.items, t)) {
       h += '<div class="banner info">' + I.alert + '<div><b>اجمعهن بجلسة وحدة:</b> تبديل سلك ' + c.wire.n + ' (' + fmtShort(c.wire.due) + ') وتصوير ' + c.xray.n + ' (' + fmtShort(c.xray.due) + ') — بينهن ' + (c.gap ? daysTxt(c.gap) : 'نفس اليوم') + '</div></div>';
@@ -187,11 +247,15 @@ function viewPatient(id) {
   if (p.category === 'active' || S.photos.some(f => f.patientId === p.id)) {
     h += '<button class="btn block" onclick="go(\'survey/' + p.id + '\')">📋 استبيانات المريض</button>';
   }
+  const paid = moneyText(paidTotals(sessionsOf(p.id)));
+  h += '<button class="btn block" onclick="go(\'pay/' + p.id + '\')">💵 مدفوعات المريض' + (paid ? ': <bdi>' + paid + '</bdi>' : '') + '</button>';
 
-  if (p.category !== 'archive') {
+  {
     h += '<div class="card next-box"><span>الموعد الجاي:</span> <b>' + (st.next ? fmtDate(st.next.date) : 'مو محدد') + '</b>' +
       (st.next && st.next.auto ? ' <small>(حسب البروتوكول — ' + esc(st.next.label) + ')</small>'
-        : st.next && st.next.important ? ' <span class="badge late">مهم</span>' : '') + '</div>';
+        : '') +
+      (st.next ? (apptTime(p, st.next.date) ? '<div><b>🕑 ' + fmtTime(apptTime(p, st.next.date)) + '</b></div>' : '') +
+        '<button class="btn small time-btn" onclick="App.openAppt(\'' + p.id + '\',\'' + st.next.date + '\')">🕑 تعديل التاريخ أو الساعة</button>' : '') + '</div>';
   }
 
   h += '<h2>سجل الجلسات <span class="count">' + ss.length + '</span></h2>' +
@@ -239,8 +303,10 @@ function viewProtocol(p, items, t) {
 
 function sessionCard(p, s) {
   const chips = [];
+  if (s.isFollowUp) chips.push('<span class="badge muted">نهاية البحث</span>');
   if (s.wire) chips.push('<span class="badge ok">تم تبديل السلك</span>');
   if (s.xray) chips.push('<span class="badge ok">تم التصوير</span>');
+  const money = moneyText(paidTotals([s]));
   const field = (label, v) => v ? '<div class="s-field"><span>' + label + '</span>' + nl2br(v) + '</div>' : '';
   return '<div class="card session">' +
     '<div class="s-head"><b>' + fmtDate(s.date) + '</b><div class="s-actions">' +
@@ -249,7 +315,8 @@ function sessionCard(p, s) {
     (chips.length ? '<div class="s-chips">' + chips.join(' ') + '</div>' : '') +
     (s.wire && p.category === 'active' ? '<div class="btn-row">' + surveySendButton(p, s) + '</div>' : '') +
     field('العمل المنجز', s.work) + field('المطلوب بالجلسة الجاية', s.nextRequired) + field('ملاحظات', s.notes) +
-    (s.nextDate ? '<div class="s-field"><span>الموعد الجاي</span>' + fmtDate(s.nextDate) + (s.important ? ' — <b class="txt-late">مهم الالتزام</b>' : '') + '</div>' : '') +
+    (money ? '<div class="s-field"><span>المدفوع</span><bdi class="money">' + money + '</bdi></div>' : '') +
+    (s.nextDate ? '<div class="s-field"><span>الموعد الجاي</span>' + fmtDate(s.nextDate) + (apptTime(p, s.nextDate) ? ' — 🕑 ' + fmtTime(apptTime(p, s.nextDate)) : '') + '</div>' : '') +
     '</div>';
 }
 
@@ -266,18 +333,23 @@ function viewPatientForm(id, cat) {
     '<label>رقم الهاتف<input name="phone" type="tel" inputmode="tel" dir="ltr" placeholder="09xxxxxxxx" value="' + esc(p.phone) + '"></label>' +
     '<div class="lbl">التصنيف</div><div class="seg seg-2">' + catBtns + '</div>' +
     '<div id="grp-wrap"><div class="lbl">المجموعة</div><div class="seg seg-3">' + grpBtns + '</div></div>' +
-    '<label>تاريخ بداية العلاج<input name="startDate" type="date" value="' + esc(p.startDate) + '"></label>' +
+    '<label>تاريخ بداية العلاج<input name="startDate" type="date" value="' + esc(p.startDate) + '"' + (id ? '' : ' onchange="App.drawOld(this.form)"') + '></label>' +
+    (id ? '' : '<div class="lbl">💵 كلفة العلاج الكاملة <small>(اختياري)</small></div>' + moneyInputs('cost', {})) +
+    (id ? '' : '<div id="old-box" hidden></div>') +
     '<label>ملاحظات عامة<textarea name="notes" rows="3">' + esc(p.notes) + '</textarea></label>' +
     '<button class="btn primary block" type="submit">حفظ</button></form>';
 }
 
 /* ---------- نموذج الجلسة ---------- */
+function moneyInputs(prefix, obj) {
+  return '<div class="pay-two">' + CURRENCIES.map(([c, , name]) => '<label>' + name + '<input name="' + prefix + c + '" inputmode="decimal" dir="ltr" autocomplete="off" placeholder="0" value="' + (obj[prefix + c] || '') + '"></label>').join('') + '</div>';
+}
 function viewSessionForm(pid, sid) {
   const p = getPatient(pid);
   if (!p) return emptyBox('المريض مو موجود');
-  const s = sid ? S.sessions.find(x => x.id === sid) : { date: todayStr(), work: '', nextRequired: '', notes: '', wire: false, xray: false, nextDate: '', important: false };
+  const s = sid ? S.sessions.find(x => x.id === sid) : { date: todayStr(), work: '', nextRequired: '', notes: '', wire: false, xray: false, nextDate: '' };
   if (!s) return emptyBox('الجلسة مو موجودة');
-  const isActive = p.category === 'active', hasNext = p.category !== 'archive';
+  const isActive = p.category === 'active';
   let h = '<form class="card form" data-pid="' + pid + '" data-sid="' + (sid || '') + '" onsubmit="App.saveSession(event,\'' + pid + '\',' + (sid ? '\'' + sid + '\'' : 'null') + ')">' +
     '<div class="form-for">' + esc(p.name) + ' — ' + CATEGORIES[p.category] + '</div>' +
     '<label>تاريخ الجلسة<input name="date" type="date" required value="' + esc(s.date) + '" onchange="App.sessionHint(\'' + pid + '\');App.nextLabel()"></label>' +
@@ -289,20 +361,159 @@ function viewSessionForm(pid, sid) {
       '<label class="check"><input type="checkbox" name="wire"' + (s.wire ? ' checked' : '') + ' onchange="App.nextLabel()"><span>تم تبديل السلك</span></label>' +
       '<label class="check"><input type="checkbox" name="xray"' + (s.xray ? ' checked' : '') + ' onchange="App.nextLabel()"><span>تم التصوير</span></label></div>';
   }
-  if (hasNext) {
-    h += '<div class="lbl">الموعد الجاي</div><div class="quick">' +
-      (isActive ? '<button type="button" class="chip" data-q="0" onclick="App.quickNext(0)">حسب البروتوكول</button>' : '') +
-      '<button type="button" class="chip" data-q="14" onclick="App.quickNext(14)">أسبوعين</button>' +
-      '<button type="button" class="chip" data-q="21" onclick="App.quickNext(21)">3 أسابيع</button>' +
-      '<button type="button" class="chip" data-q="m" onclick="App.quickNext(\'m\')">شهر</button>' +
-      (isActive ? '' : '<button type="button" class="chip" data-q="0" onclick="App.quickNext(0)">بدون</button>') + '</div>' +
-      '<input name="nextDate" type="date" value="' + esc(s.nextDate) + '" oninput="App.nextLabel()"><div id="next-label" class="hint"></div>' +
-      '<div class="lbl">مهم الالتزام بالموعد؟</div><div class="seg seg-2">' +
-      '<label class="seg-opt"><input type="radio" name="important" value="1"' + (s.important ? ' checked' : '') + '><span>نعم</span></label>' +
-      '<label class="seg-opt"><input type="radio" name="important" value="0"' + (!s.important ? ' checked' : '') + '><span>لا</span></label></div>';
+  h += '<div class="lbl">💵 المدفوع بهالجلسة</div>' + moneyInputs('paid', s) +
+    '<div class="lbl">الموعد الجاي</div><div class="quick">' +
+    (isActive ? '<button type="button" class="chip" data-q="0" onclick="App.quickNext(0)">حسب البروتوكول</button>' : '') +
+    '<button type="button" class="chip" data-q="14" onclick="App.quickNext(14)">أسبوعين</button>' +
+    '<button type="button" class="chip" data-q="21" onclick="App.quickNext(21)">3 أسابيع</button>' +
+    '<button type="button" class="chip" data-q="m" onclick="App.quickNext(\'m\')">شهر</button>' +
+    (isActive ? '' : '<button type="button" class="chip" data-q="0" onclick="App.quickNext(0)">بدون</button>') + '</div>' +
+    '<input name="nextDate" type="date" value="' + esc(s.nextDate) + '" oninput="App.nextLabel()">' + timePicker('') + '<div id="next-label" class="hint"></div>';
+  return h + '<button class="btn primary block" type="submit">حفظ الجلسة</button></form>';
+}
+
+/* ---------- المدفوعات ---------- */
+function payLine(p) {
+  const paid = paidTotals(sessionsOf(p.id)), rest = remaining(p, paid);
+  const left = CURRENCIES.filter(([c]) => rest[c] > 0).map(([c]) => fmtMoney(rest[c], c)).join(' + ');
+  const parts = [];
+  if (moneyText(paid)) parts.push('مدفوع: <bdi class="money">' + moneyText(paid) + '</bdi>');
+  if (left) parts.push('باقي: <bdi class="money txt-late">' + left + '</bdi>');
+  else if (Object.keys(rest).length) parts.push('<span class="badge ok">خالص ✓</span>');
+  return parts.join(' · ') || 'ما في دفعات';
+}
+function viewPayments() {
+  const total = moneyText(paidTotals(S.sessions.filter(s => getPatient(s.patientId))));
+  const list = S.patients.slice().sort((a, b) => a.name.localeCompare(b.name, 'ar'));
+  if (!list.length) return emptyBox('ما في مرضى لسا');
+  return '<div class="card next-box"><span>مجموع المقبوض من كل المرضى:</span> <b><bdi class="money">' + (total || '0') + '</bdi></b></div>' +
+    '<div class="search-box">' + I.search + '<input type="search" placeholder="ابحث باسم المريض…" oninput="App.filterPay(this.value)" autocomplete="off"></div>' +
+    '<div class="card list">' + list.map(p => '<div class="row pay-row" data-name="' + esc(normalizeArabic(p.name)) + '" onclick="go(\'pay/' + p.id + '\')"><div class="row-main"><div class="row-title">' + esc(p.name) + '</div>' +
+      '<div class="row-sub">' + payLine(p) + '</div></div></div>').join('') + '</div>';
+}
+function viewPay(pid) {
+  const p = getPatient(pid);
+  if (!p) return emptyBox('المريض مو موجود');
+  const ss = sortSessionsDesc(sessionsOf(pid)), paid = paidTotals(ss), rest = remaining(p, paid);
+  const line = (label, v, cls) => '<div class="pay-line"><span>' + label + '</span><bdi class="money ' + (cls || '') + '">' + v + '</bdi></div>';
+  const rows = CURRENCIES.filter(([c]) => p['cost' + c] || paid[c]).map(([c, , name]) => '<div class="pay-block"><b>' + name + '</b>' +
+    (p['cost' + c] ? line('الكلفة', fmtMoney(p['cost' + c], c)) : '') + line('المدفوع', fmtMoney(paid[c], c)) +
+    (rest[c] === undefined ? '' : rest[c] < 0 ? line('دفع زيادة', fmtMoney(-rest[c], c)) : line('الباقي', fmtMoney(rest[c], c), rest[c] ? 'txt-late' : '')) + '</div>').join('');
+  const pays = ss.filter(s => s.paidSYP || s.paidUSD);
+  return '<button class="btn block" onclick="go(\'patient/' + p.id + '\')">صفحة المريض: ' + esc(p.name) + '</button>' +
+    '<div class="card">' + (rows || '<p class="hint">لسا ما في دفعات ولا كلفة.</p>') + '</div>' +
+    '<h2>الدفعات حسب تاريخ الجلسة <span class="count">' + pays.length + '</span></h2>' +
+    (pays.length ? '<div class="card list">' + pays.map(s => '<div class="row" onclick="go(\'session/' + p.id + '/' + s.id + '\')"><div class="row-main"><div class="row-title">' + fmtDate(s.date) + '</div>' +
+      (s.work ? '<div class="row-sub">' + esc(s.work) + '</div>' : '') + '</div><bdi class="money pay-amt">' + moneyText(paidTotals([s])) + '</bdi></div>').join('') + '</div>' +
+      '<p class="hint">👆 اكبس على الدفعة لتعدّلها.</p>' : emptyBox('ما في دفعات مسجّلة')) +
+    '<button class="btn primary block" onclick="go(\'session/' + p.id + '\')">' + I.plus + 'جلسة جديدة مع دفعة</button>' +
+    '<form class="card form" onsubmit="App.saveCost(event,\'' + p.id + '\')"><h3>كلفة العلاج الكاملة</h3>' +
+    '<p class="hint">اختياري. الباقي بينحسب لكل عملة لحالها (ما في سعر صرف).</p>' + moneyInputs('cost', p) +
+    '<button class="btn block" type="submit">حفظ الكلفة</button></form>';
+}
+
+/* ---------- الوضع الليلي ---------- */
+function applyTheme(dark) {
+  if (dark) document.documentElement.dataset.theme = 'dark'; else delete document.documentElement.dataset.theme;
+  try { localStorage.setItem('green-theme', dark ? 'dark' : 'light'); } catch (e) { /* ما انحفظ */ }
+  const m = document.querySelector('meta[name=theme-color]'); if (m) m.content = dark ? '#0c2b28' : '#0f766e';
+}
+
+/* ---------- موعد بعد انتهاء البحث ---------- */
+function followUpDialog(pid) {
+  const p = getPatient(pid);
+  if (!p || p.category !== 'finished') return;
+  const old = $('#fud'); if (old) old.remove();
+  const d = document.createElement('dialog');
+  d.id = 'fud'; d.className = 'sheet';
+  d.innerHTML = '<form class="form" onsubmit="App.saveFollowUp(event,\'' + pid + '\')"><h3>خلص البحث ✓</h3>' +
+    '<p class="hint">أيمت الموعد القادم لـ «' + esc(p.name) + '»؟</p>' +
+    '<div class="quick">' + [[30, 'شهر'], [90, '3 أشهر'], [180, '6 أشهر'], [365, 'سنة']].map(([n, l]) => '<button type="button" class="chip" onclick="App.fuPick(' + n + ')">' + l + '</button>').join('') + '</div>' +
+    '<label>التاريخ<input name="fuDate" type="date" min="' + addDays(todayStr(), 1) + '" required></label>' + timePicker('') +
+    '<button class="btn primary block" type="submit">حفظ الموعد</button>' +
+    '<button type="button" class="btn block" onclick="this.closest(\'dialog\').close()">بدون موعد</button></form>';
+  d.addEventListener('close', () => d.remove());
+  document.body.appendChild(d);
+  App.timeUI(d.querySelector('.time-box'));
+  d.showModal();
+}
+function offerFollowUp(pid) { setTimeout(() => followUpDialog(pid), 400); }
+
+/* ---------- مريض بلّش من قبل ---------- */
+/* الموعد بينحسب منجز إذا تاريخو من (الموعد - 3) لقبل (الموعد اللي بعدو من نفس النوع - 3) */
+function dueRange(type, due, next) {
+  return [addDays(due, -PROTOCOL.doneWindow), addDays(next || addDays(due, typeEvery(type)), -PROTOCOL.doneWindow - 1)];
+}
+function pastRow() {
+  return '<div class="past-row ps-row"><div class="sv-head"><b>جلسة سابقة</b><button type="button" class="icon-btn" onclick="this.closest(\'.ps-row\').remove()" aria-label="حذف">' + I.trash + '</button></div>' +
+    '<label>التاريخ<input type="date" class="ps-date" max="' + todayStr() + '"></label>' +
+    '<label>العمل المنجز<input type="text" class="ps-work"></label>' +
+    '<div class="pay-two"><label>مدفوع ليرة<input class="ps-syp" inputmode="decimal" dir="ltr"></label><label>مدفوع دولار<input class="ps-usd" inputmode="decimal" dir="ltr"></label></div>' +
+    '<label class="check"><input type="checkbox" class="ps-wire"><span>تم تبديل السلك</span></label>' +
+    '<label class="check"><input type="checkbox" class="ps-xray"><span>تم التصوير</span></label></div>';
+}
+/* بيقرا القسم: بيرجّع الجلسات اللي لازم تنحفظ، أو رسالة خطأ */
+function readOld(form, p) {
+  const box = form.querySelector('#old-box'), out = [], t = todayStr();
+  if (!box || box.hidden) return { sessions: out };
+  const add = o => {
+    let s = out.find(x => x.date === o.date);
+    if (!s) out.push(s = { id: DB.newId(), patientId: p.id, createdAt: Date.now() + out.length, date: o.date, work: '', nextRequired: '', notes: '', wire: false, xray: false, nextDate: '' });
+    s.wire = s.wire || !!o.wire; s.xray = s.xray || !!o.xray;
+    s.work = [s.work, o.work].filter(Boolean).join(' + ');
+    for (const c of ['SYP', 'USD']) if (o['paid' + c]) s['paid' + c] = (s['paid' + c] || 0) + o['paid' + c];
+  };
+  for (const row of box.querySelectorAll('.pg-row')) {
+    if (!row.querySelector('input[type=checkbox]').checked) continue;
+    const type = row.dataset.type, date = row.querySelector('input[type=date]').value;
+    const [min, max] = dueRange(type, row.dataset.due, row.dataset.next);
+    if (!date || date < min || date > max || date > t || date < p.startDate)
+      return { error: 'تاريخ ' + itemName(type) + ' ' + row.dataset.n + ' لازم يكون بين ' + fmtShort(min) + ' و ' + fmtShort(max > t ? t : max) };
+    add({ date, [type]: true, work: itemName(type) });
   }
-  h += '<button class="btn primary block" type="submit">حفظ الجلسة</button></form>';
-  return h;
+  for (const row of box.querySelectorAll('.ps-row')) {
+    const date = row.querySelector('.ps-date').value, work = row.querySelector('.ps-work').value.trim();
+    const wire = row.querySelector('.ps-wire').checked, xray = row.querySelector('.ps-xray').checked;
+    const syp = parseMoney(row.querySelector('.ps-syp').value), usd = parseMoney(row.querySelector('.ps-usd').value);
+    if (syp === null || usd === null) return { error: 'المبلغ المدفوع لازم يكون رقم' };
+    if (!date && !work && !wire && !xray && !syp && !usd) continue;
+    if (!date || date < p.startDate || date > t) return { error: 'تاريخ الجلسة السابقة لازم يكون بين ' + fmtShort(p.startDate) + ' واليوم' };
+    add({ date, work, wire, xray, paidSYP: syp, paidUSD: usd });
+  }
+  return { sessions: out };
+}
+
+/* ---------- ساعة الموعد وأيام الأسبوع ---------- */
+function timePicker(time) {
+  const [hh, mm] = (time || '').split(':');
+  return '<div class="time-box"><div class="lbl">الساعة</div><div class="pill-row">' +
+    HOURS.map(h => '<button type="button" class="pill-btn" data-h="' + pad2(h) + '" onclick="App.pickHour(this,\'' + pad2(h) + '\')">' + hourLabel(h) + '</button>').join('') + '</div>' +
+    '<div class="lbl">الدقائق</div><div class="pill-row">' +
+    MINUTES.map(m => '<button type="button" class="pill-btn" dir="ltr" data-m="' + m + '" onclick="App.pickMin(this,\'' + m + '\')">:' + m + '</button>').join('') +
+    '<button type="button" class="pill-btn ghost" onclick="App.pickHour(this,\'\')">بدون وقت</button></div>' +
+    '<input type="hidden" name="nextTime" value="' + esc(time || '') + '" data-h="' + esc(hh || '') + '" data-m="' + esc(mm || '') + '"></div>';
+}
+/* تاريخ الموعد الجاي بنموذج الجلسة: اليدوي، وإلا اللي بيحسبو البروتوكول */
+function targetDate(form) {
+  const manual = form.elements.nextDate ? form.elements.nextDate.value : '';
+  if (manual) return manual;
+  const p = getPatient(form.dataset.pid);
+  if (!p || p.category !== 'active') return '';
+  const date = form.elements.date.value || todayStr();
+  const others = sessionsOf(p.id).filter(s => s.id !== form.dataset.sid).concat([{ date, wire: form.elements.wire.checked, xray: form.elements.xray.checked }]);
+  const auto = protocolNextAfter(protocolItems(p, others, date), date);
+  return auto ? auto.due : '';
+}
+/* إذا "الموعد الجاي" بآخر جلسة كان واحد من المواعيد اللي انسحبت، منحدّثه */
+async function syncNextDate(oldP, newP) {
+  const last = sortSessionsDesc(sessionsOf(oldP.id))[0];
+  if (!last || !last.nextDate) return;
+  for (const type of ['wire', 'xray']) {
+    const i = typeDues(oldP, type).indexOf(last.nextDate);
+    if (i < 0) continue;
+    const d = typeDues(newP, type)[i];
+    if (d !== last.nextDate && d > last.date) return DB.put('sessions', { ...last, nextDate: d });
+  }
 }
 
 /* ---------- الاستبيانات ---------- */
@@ -359,9 +570,7 @@ function viewSurvey(pid) {
       sl.photos.map(f => '<button type="button" class="sv-thumb" onclick="App.openPhoto(\'' + f.id + '\')" aria-label="عرض الصورة"><img data-photo="' + f.id + '" alt=""></button>').join('') +
       '<label class="sv-add">' + I.plus + '<span>رفع صورة</span><input type="file" accept="image/*" multiple hidden onchange="App.addPhotos(this,\'' + pid + '\',\'' + s.id + '\',' + sl.d + ')"></label>' +
       '</div></div>').join('') + '</div>').join('') +
-    '<dialog id="pv" class="sheet"><img id="pv-img" class="sv-view" alt="صورة الاستبيان">' +
-    '<div class="btn-row"><a id="pv-down" class="btn">تنزيل</a><button type="button" id="pv-del" class="btn danger-outline">حذف</button>' +
-    '<button type="button" class="btn" onclick="this.closest(\'dialog\').close()">إغلاق</button></div></dialog>';
+    '';
 }
 
 function fillThumbs() {
@@ -457,42 +666,123 @@ async function readBackup(file, onPhotos) {
   return head;
 }
 
+/* ---------- التراجع عن آخر تعديل (خطوة وحدة، صالحة ليوم) ---------- */
+const UNDO_LABELS = {
+  savePatient: 'حفظ المريض', deletePatient: 'حذف المريض', finishResearch: 'إنهاء البحث', saveSession: 'حفظ الجلسة', deleteSession: 'حذف الجلسة',
+  saveQuick: 'تسجيل موعد منجز', saveFollowUp: 'موعد بعد الانتهاء', saveMove: 'تعديل موعد', resetMoves: 'ترجيع المواعيد', applyAppt: 'تغيير الموعد',
+  saveCost: 'حفظ الكلفة', addPhotos: 'رفع صورة', removePhoto: 'حذف صورة', deleteDemo: 'حذف البيانات التجريبية', addDemo: 'إضافة البيانات التجريبية'
+};
+function snapshotState() { return JSON.stringify({ patients: S.patients.concat(S.legacy), sessions: S.sessions, photos: S.photos }); }
+/* مسح ملفات الصور اللي ما عاد في داعي إلها */
+async function cleanPhotos() {
+  const keep = new Set(S.undo ? JSON.parse(S.undo.data).photos.map(f => f.id) : []);
+  try { await DB.gcPhotoData(keep); } catch (e) { /* مو مشكلة، بتنمسح بعدين */ }
+}
+function installUndo() {
+  for (const name of Object.keys(UNDO_LABELS)) {
+    const fn = App[name];
+    App[name] = async function (...a) {
+      const before = snapshotState();
+      const r = await fn.apply(App, a);
+      if (snapshotState() !== before) {
+        S.undo = { label: UNDO_LABELS[name], data: before, at: Date.now() };
+        try { await DB.setSetting('undo', S.undo); await cleanPhotos(); } catch (e) { /* ما انحفظت اللقطة */ }
+        $('#undo').hidden = false;
+        showUndoPill();
+      }
+      return r;
+    };
+  }
+}
+/* المفتاح مميّز: على github.io التطبيقات بتشترك بنفس localStorage */
+function undoPillOn() { try { return localStorage.getItem('green-undoPill') !== 'off'; } catch (e) { return true; } }
+function showUndoPill() {
+  const el = $('#undo-pill'); if (!S.undo || !undoPillOn()) return;
+  el.textContent = '↩ تراجع عن: ' + S.undo.label;
+  el.hidden = false;
+  clearTimeout(showUndoPill._t); showUndoPill._t = setTimeout(() => { el.hidden = true; }, 2000);
+}
+
 /* ---------- الإعدادات ---------- */
+const SET_PAGES = {
+  wa: { title: 'رسالة تذكير الموعد', icon: '💬', group: 'الرسائل', sub: () => 'نص رسالة الواتساب' },
+  survey: { title: 'رسالة الاستبيانات', icon: '📋', group: 'الرسائل', sub: () => 'بتنبعت بعد تبديل السلك' },
+  look: { title: 'المظهر وزر التراجع', icon: '🎨', group: 'الشكل', sub: () => (document.documentElement.dataset.theme === 'dark' ? 'وضع ليلي' : 'وضع نهاري') },
+  backup: { title: 'النسخ الاحتياطي', icon: '💾', group: 'البيانات', sub: () => 'آخر نسخة: ' + (S.settings.lastBackup ? fmtDate(S.settings.lastBackup.slice(0, 10)) : 'ولا مرة') },
+  demo: { title: 'البيانات التجريبية', icon: '🧪', group: 'البيانات', sub: () => { const n = S.patients.filter(p => p.demo).length; return n ? n + ' مرضى تجريبيين' : 'ما في'; } },
+  about: { title: 'عن التطبيق', icon: 'ℹ️', group: 'البيانات', sub: () => 'النسخة ' + APP_VERSION }
+};
 function viewSettings() {
-  const lb = S.settings.lastBackup;
-  const demoCount = S.patients.filter(p => p.demo).length;
-  return '<div class="card form"><h3>رسالة واتساب</h3>' +
-    '<p class="hint">استعمل {الاسم} و{الموعد} وبينحطوا أوتوماتيكياً.</p>' +
-    '<textarea id="wa-tpl" rows="4">' + esc(S.settings.waTemplate) + '</textarea>' +
+  let h = '', group = '';
+  for (const [key, pg] of Object.entries(SET_PAGES)) {
+    if (pg.group !== group) { if (group) h += '</div>'; group = pg.group; h += '<h2>' + group + '</h2><div class="card list">'; }
+    h += '<div class="row set-row" onclick="go(\'settings/' + key + '\')"><span class="set-ic">' + pg.icon + '</span><div class="row-main"><div class="row-title">' + pg.title + '</div>' +
+      '<div class="row-sub">' + pg.sub() + '</div></div><span class="chev">‹</span></div>';
+  }
+  return h + '</div>';
+}
+function viewSetting(key) {
+  if (key === 'wa') return '<div class="card form">' +
+    '<p class="hint">استعمل {الاسم} و{الموعد} و{الوقت} وبينحطوا أوتوماتيكياً. إذا الموعد بدون ساعة، كلمة "الساعة {الوقت}" بتنشال لحالها.</p>' +
+    '<textarea id="wa-tpl" rows="5">' + esc(S.settings.waTemplate) + '</textarea>' +
     '<div class="btn-row"><button class="btn primary" onclick="App.saveTemplate()">حفظ</button>' +
     '<button class="btn" onclick="App.resetTemplate()">النص الافتراضي</button></div>' +
-    '<p class="hint">مثال: ' + esc(fillTemplate(S.settings.waTemplate, 'أحمد', fmtDate(addDays(todayStr(), 7)))) + '</p></div>' +
-
-    '<div class="card form"><h3>رسالة الاستبيانات</h3>' +
+    '<p class="hint">مثال: ' + esc(fillTemplate(S.settings.waTemplate, 'أحمد', fmtDate(addDays(todayStr(), 7)), fmtTime('10:30'))) + '</p></div>';
+  if (key === 'survey') return '<div class="card form">' +
     '<p class="hint">{التواريخ} بينحط محلها جدول التواريخ الأربعة، و{الاسم} اسم المريض.</p>' +
-    '<textarea id="sv-tpl" rows="5">' + esc(S.settings.surveyTemplate) + '</textarea>' +
+    '<textarea id="sv-tpl" rows="6">' + esc(S.settings.surveyTemplate) + '</textarea>' +
     '<div class="btn-row"><button class="btn primary" onclick="App.saveSurveyTemplate()">حفظ</button>' +
-    '<button class="btn" onclick="App.resetSurveyTemplate()">النص الافتراضي</button></div></div>' +
-
-    '<div class="card form"><h3>النسخ الاحتياطي</h3>' +
-    '<p>آخر نسخة: <b>' + (lb ? fmtDate(lb.slice(0, 10)) : 'ولا مرة') + '</b></p>' +
-    '<p class="hint">النسخة بتشمل صور الاستبيانات (' + S.photos.length + ' صورة، حوالي ' +
+    '<button class="btn" onclick="App.resetSurveyTemplate()">النص الافتراضي</button></div></div>';
+  if (key === 'look') return '<div class="card form"><h3>الوضع الليلي</h3>' +
+    '<label class="check"><input type="checkbox"' + (document.documentElement.dataset.theme === 'dark' ? ' checked' : '') + ' onchange="App.toggleTheme()"><span>ألوان غامقة</span></label></div>' +
+    '<div class="card form"><h3>زر التراجع</h3>' +
+    '<label class="check"><input type="checkbox"' + (undoPillOn() ? ' checked' : '') + ' onchange="App.setUndoPill(this.checked)"><span>أظهر زر «تراجع» لثانيتين بعد كل تعديل</span></label>' +
+    '<p class="hint">زر التراجع اللي بأعلى الصفحة بيضل موجود بالحالتين.</p></div>';
+  if (key === 'backup') return '<div class="card form">' +
+    '<p>آخر نسخة: <b>' + (S.settings.lastBackup ? fmtDate(S.settings.lastBackup.slice(0, 10)) : 'ولا مرة') + '</b></p>' +
+    '<p class="hint">النسخة بتشمل المدفوعات وصور الاستبيانات (' + S.photos.length + ' صورة، حوالي ' +
     Math.round(S.photos.reduce((n, f) => n + (f.size || 0), 0) / 1048576 * 10) / 10 + ' ميغا).</p>' +
     '<p class="hint">بينزل ملف بمجلد التنزيلات (Downloads). ابعتو لحالك على واتساب أو حطّو على Google Drive ليكون بأمان.</p>' +
     '<button class="btn primary block" onclick="App.exportBackup()">تصدير نسخة احتياطية</button>' +
-    '<label class="btn block">استيراد نسخة احتياطية<input type="file" accept=".json,application/json" hidden onchange="App.importBackup(this)"></label></div>' +
-
-    '<div class="card form"><h3>البيانات التجريبية</h3>' +
-    '<p class="hint">' + (demoCount ? 'في ' + demoCount + ' مرضى تجريبيين.' : 'ما في بيانات تجريبية.') + '</p>' +
-    (demoCount ? '<button class="btn danger-outline block" onclick="App.deleteDemo()">حذف البيانات التجريبية</button>'
-      : '<button class="btn block" onclick="App.addDemo()">إضافة بيانات تجريبية</button>') + '</div>' +
-
-    '<div class="card form"><h3>عن التطبيق</h3><p class="hint">كل البيانات محفوظة على هالجهاز بس، وما بتنبعت لأي مكان. ' +
+    '<label class="btn block">استيراد نسخة احتياطية<input type="file" accept=".json,application/json" hidden onchange="App.importBackup(this)"></label></div>';
+  if (key === 'demo') {
+    const n = S.patients.filter(p => p.demo).length;
+    return '<div class="card form"><p class="hint">' + (n ? 'في ' + n + ' مرضى تجريبيين.' : 'ما في بيانات تجريبية.') + '</p>' +
+      (n ? '<button class="btn danger-outline block" onclick="App.deleteDemo()">حذف البيانات التجريبية</button>'
+        : '<button class="btn block" onclick="App.addDemo()">إضافة بيانات تجريبية</button>') + '</div>';
+  }
+  return '<div class="card form"><p>النسخة <b dir="ltr">' + APP_VERSION + '</b></p><p class="hint">كل البيانات محفوظة على هالجهاز بس، وما بتنبعت لأي مكان. ' +
     'عدد المرضى: ' + S.patients.length + ' — عدد الجلسات: ' + S.sessions.length + '</p></div>';
 }
 
+/* ---------- الأقسام الملغاة: حذف مرضاها بعد التأكيد ---------- */
+function offerLegacy() {
+  if (!S.legacy.length || $('#legacy')) return;
+  const d = document.createElement('dialog');
+  d.id = 'legacy'; d.className = 'sheet';
+  const names = S.legacy.map(p => '• ' + esc(p.name)).join('<br>');
+  d.innerHTML = '<div class="form"><h3>انشالوا قسمي الأرشيف والحالات النادرة</h3>' +
+    '<p>فيهن <b>' + S.legacy.length + '</b> مريض، ورح ينحذفوا <b>نهائياً</b> مع جلساتهم وصورهم:</p><div class="legacy-names">' + names + '</div>' +
+    '<p class="hint">نزّل نسخة احتياطية أول: هي الطريقة الوحيدة لترجّعهن.</p>' +
+    '<button type="button" class="btn primary block" data-a="backup">نزّل نسخة احتياطية</button>' +
+    '<button type="button" class="btn danger-outline block" data-a="delete">احذفهن نهائياً</button>' +
+    '<button type="button" class="btn block" data-a="later">مو هلأ</button></div>';
+  d.addEventListener('click', async e => {
+    const a = e.target.closest('button[data-a]'); if (!a) return;
+    if (a.dataset.a === 'backup') return App.exportBackup();
+    if (a.dataset.a === 'delete') {
+      if (!await ask('حذف ' + S.legacy.length + ' مريض نهائياً؟ ما بينفع معها زر التراجع.', 'احذف نهائياً')) return;
+      await App.purgeLegacy();
+    }
+    d.close();
+  });
+  d.addEventListener('close', () => d.remove());
+  document.body.appendChild(d);
+  d.showModal();
+}
+
 /* ---------- التنقّل ---------- */
-const TITLES = { home: 'متابعة التقويم', research: 'مرضى البحث', surveys: 'الاستبيانات', archive:'الأرشيف', rare: 'الحالات النادرة', settings: 'الإعدادات' };
+const TITLES = { home: 'متابعة التقويم', research: 'مرضى البحث', surveys: 'الاستبيانات', payments: 'المدفوعات', settings: 'الإعدادات' };
 
 function render() {
   const parts = (location.hash.replace(/^#\/?/, '') || 'home').split('/');
@@ -502,30 +792,51 @@ function render() {
     case 'research': html = viewResearch(); break;
     case 'surveys': html = viewSurveys(); break;
     case 'survey': { const p = getPatient(a); html = viewSurvey(a); title = p ? 'استبيانات ' + p.name : ''; tab = 'surveys'; sub = true; break; }
-    case 'archive': case 'rare': html = viewCategory(view); break;
-    case 'settings': html = viewSettings(); sub = true; break;
+    case 'payments': html = viewPayments(); break;
+    case 'pay': { const p = getPatient(a); html = viewPay(a); title = p ? 'مدفوعات ' + p.name : ''; tab = 'payments'; sub = true; break; }
+    case 'settings': if (a && SET_PAGES[a]) { html = viewSetting(a); title = SET_PAGES[a].title; sub = true; } else html = viewSettings(); break;
     case 'patient': { const p = getPatient(a); html = viewPatient(a); title = p ? p.name : ''; tab = p ? tabOf(p) : ''; sub = true; break; }
     case 'edit': { const p = getPatient(a); html = viewPatientForm(a); title = 'تعديل المريض'; tab = p ? tabOf(p) : ''; sub = true; break; }
-    case 'new': html = viewPatientForm(null, a); title = 'مريض جديد'; tab = tabOf({ category: a }); sub = true; break;
+    case 'new': html = viewPatientForm(null, a); title = 'مريض جديد'; tab = 'research'; sub = true; break;
     case 'session': { const p = getPatient(a); html = viewSessionForm(a, b); title = b ? 'تعديل جلسة' : 'جلسة جديدة'; tab = p ? tabOf(p) : ''; sub = true; break; }
     default: html = viewHome(); tab = 'home';
   }
   $('#title').textContent = title;
   $('#back').hidden = !sub;
   $('#main').innerHTML = html;
+  $('#undo').hidden = !S.undo;
+  fillThumbs();
   document.querySelectorAll('.tabbar a').forEach(el => el.classList.toggle('on', el.dataset.tab === tab));
   if (view === 'new' || view === 'edit') App.toggleGroup();
   if (view === 'session') { App.sessionHint(a); App.nextLabel(); }
-  if (view === 'survey') fillThumbs();
   if (S.askSurvey && view !== 'session') {
     const ask = S.askSurvey; S.askSurvey = null;
     if ((view === 'patient' || view === 'survey') && a === ask.pid) showSurveyPrompt(ask.pid, ask.sid);
   }
 }
-function tabOf(p) { return isResearch(p) ? 'research' : p.category; }
+function tabOf() { return 'research'; }
 
 /* ---------- الأفعال (الأزرار) ---------- */
 const App = {
+  filterPay(q) {
+    const n = normalizeArabic(q);
+    document.querySelectorAll('.pay-row').forEach(r => { r.hidden = !!n && !r.dataset.name.includes(n); });
+  },
+  async saveCost(e, pid) {
+    e.preventDefault();
+    const f = e.target.elements, p = { ...getPatient(pid) };
+    for (const [c] of CURRENCIES) {
+      const v = parseMoney(f['cost' + c].value);
+      if (v === null) return tell('الكلفة لازم تكون رقم');
+      if (v) p['cost' + c] = v; else delete p['cost' + c];
+    }
+    await DB.put('patients', p); await load(); toast('انحفظت الكلفة ✓'); render();
+  },
+  async purgeLegacy() {
+    for (const p of S.legacy) await DB.removePatient(p.id, sessionsOf(p.id).map(s => s.id), photosOf(p.id).map(f => f.id));
+    S.undo = null; await DB.setSetting('undo', null);
+    await load(); await cleanPhotos(); toast('انحذفوا'); render();
+  },
   search(q) {
     const box = $('#qres'), n = normalizeArabic(q);
     if (!n) { box.innerHTML = ''; return; }
@@ -538,7 +849,29 @@ const App = {
   toggleGroup() {
     const c = document.querySelector('input[name=category]:checked');
     const w = $('#grp-wrap'); if (w) w.hidden = !(c && (c.value === 'active' || c.value === 'finished'));
+    const box = $('#old-box'); if (box) App.drawOld(box.closest('form'));
   },
+  drawOld(form) {
+    const box = form.querySelector('#old-box'); if (!box) return;
+    const start = form.elements.startDate.value, t = todayStr(), cat = form.elements.category.value;
+    const show = !!start && diffDays(t, start) >= 2 && !!cat;
+    const sig = show ? start : '';
+    box.hidden = !show;
+    if (box.dataset.sig === sig) return; // ما منمسح اللي انكتب إلا إذا تغيّر تاريخ البداية
+    box.dataset.sig = sig;
+    if (!show) { box.innerHTML = ''; return; }
+    const items = [];
+    for (const type of ['wire', 'xray']) {
+      const dues = typeDues({ startDate: start }, type);
+      dues.forEach((due, i) => { if (dueRange(type, due, dues[i + 1])[0] <= t) items.push({ type, n: i + 1, due, next: dues[i + 1] || '' }); });
+    }
+    items.sort((a, b) => a.due.localeCompare(b.due));
+    const rows = items.map(i => '<div class="past-row pg-row" data-type="' + i.type + '" data-n="' + i.n + '" data-due="' + i.due + '" data-next="' + i.next + '"><label class="check"><input type="checkbox"><span>' + itemLabel(i) + ' انعمل</span></label>' +
+      '<input type="date" value="' + (i.due > t ? t : i.due) + '" max="' + t + '" aria-label="تاريخ ' + itemLabel(i) + '"></div>').join('');
+    box.innerHTML = '<div class="lbl">مريض بلّش من قبل؟</div><p class="hint">اختياري: علّم المواعيد اللي انعملت، وضيف جلساته السابقة ودفعاته.</p>' + rows +
+      '<div class="ps-list"></div><button type="button" class="btn block" onclick="App.addPast(this)">' + I.plus + 'إضافة جلسة سابقة</button>';
+  },
+  addPast(btn) { btn.previousElementSibling.insertAdjacentHTML('beforeend', pastRow()); },
   async savePatient(e, id) {
     e.preventDefault();
     const f = new FormData(e.target);
@@ -550,31 +883,51 @@ const App = {
     p.startDate = f.get('startDate') || '';
     p.notes = (f.get('notes') || '').trim();
     if (!p.name) return toast('اكتب اسم المريض');
-    if (p.phone && !isValidSyrianPhone(p.phone) && !confirm('رقم الهاتف مو بصيغة 09xxxxxxxx (10 أرقام). بدك تحفظ هيك؟')) return;
+    if (p.phone && !isValidSyrianPhone(p.phone) && !await ask('رقم الهاتف مو بصيغة 09xxxxxxxx (10 أرقام). بدك تحفظ هيك؟')) return;
     if (p.category === 'active' && !p.startDate) return toast('مريض البحث النشط بدو تاريخ بداية');
     // تغيّر تاريخ البداية: المواعيد المعدّلة يدوياً بترجع تنحسب من جديد
     const old = id ? getPatient(id) : null;
     if (old && old.startDate !== p.startDate && p.moves) {
       if ((Object.keys(p.moves.wire || {}).length || Object.keys(p.moves.xray || {}).length) &&
-        !confirm('غيّرت تاريخ البداية، فالمواعيد اللي عدّلتها يدوياً رح ترجع تنحسب من جديد. متابعة؟')) return;
+        !await ask('غيّرت تاريخ البداية، فالمواعيد اللي عدّلتها يدوياً رح ترجع تنحسب من جديد. متابعة؟', 'متابعة')) return;
       delete p.moves;
     }
-    await DB.put('patients', p); await load();
+    const becameDone = p.category === 'finished' && (!id || getPatient(id).category !== 'finished');
+    if (becameDone) {
+      const end = p.startDate ? addDays(p.startDate, PROTOCOL.durationDays) : '';
+      p.finishedAt = !id && end && end < todayStr() ? end : todayStr();
+    }
+    if (!id) for (const [c] of CURRENCIES) {
+      const v = parseMoney(f.get('cost' + c));
+      if (v === null) return tell('الكلفة لازم تكون رقم');
+      if (v) p['cost' + c] = v;
+    }
+    let past = [];
+    if (!id && isResearch(p)) {
+      const r = readOld(e.target, p);
+      if (r.error) return tell(r.error);
+      past = r.sessions;
+    }
+    await DB.put('patients', p);
+    for (const s of past) await DB.put('sessions', s);
+    await load();
     toast('انحفظ ✓');
-    if (id) goBackOr('patient/' + id); else location.replace('#/patient/' + p.id);
+    if (id) goBack(); else replaceRoute('patient/' + p.id);
+    if (becameDone) offerFollowUp(p.id);
   },
   async deletePatient(id) {
     const p = getPatient(id);
     const n = photosOf(id).length;
-    if (!confirm('متأكد بدك تحذف "' + p.name + '" مع كل جلساته' + (n ? ' وصور استبياناته (' + n + ')' : '') + '؟ ما في رجعة.')) return;
+    if (!await ask('متأكد بدك تحذف "' + p.name + '" مع كل جلساته ودفعاته' + (n ? ' وصور استبياناته (' + n + ')' : '') + '؟', 'حذف')) return;
     await DB.removePatient(id, sessionsOf(id).map(s => s.id), photosOf(id).map(f => f.id)); await load();
-    toast('انحذف'); location.replace('#/' + tabOf(p));
+    toast('انحذف'); S.stack = ['home', tabOf(p)]; showRoute(tabOf(p));
   },
   async finishResearch(id) {
     const p = getPatient(id);
-    if (!confirm('تحويل "' + p.name + '" لـ "بحث منتهي"؟ رح توقف حسابات المواعيد إلو.')) return;
+    if (!await ask('تحويل "' + p.name + '" لـ "بحث منتهي"؟ رح توقف حسابات المواعيد إلو.')) return;
     await DB.put('patients', { ...p, category: 'finished', finishedAt: todayStr() }); await load();
     toast('صار بحث منتهي'); render();
+    offerFollowUp(id);
   },
 
   sessionHint(pid) {
@@ -583,7 +936,7 @@ const App = {
     const p = getPatient(pid);
     const items = protocolItems(p, [], inp.value).filter(i => Math.abs(diffDays(i.due, inp.value)) <= PROTOCOL.doneWindow);
     box.innerHTML = items.length ? '<div class="banner info"><div>حسب البروتوكول هالجلسة قريبة من: <b>' +
-      items.map(i => (i.type === 'wire' ? 'تبديل سلك ' : 'تصوير ') + i.n + ' (' + fmtShort(i.due) + ')').join(' و ') + '</b>. علّم المربع إذا انعمل.</div></div>' : '';
+      items.map(i => itemLabel(i) + ' (' + fmtShort(i.due) + ')').join(' و ') + '</b>. علّم المربع إذا انعمل.</div></div>' : '';
   },
   quickNext(n) {
     const d = document.querySelector('input[name=date]').value || todayStr(), inp = document.querySelector('input[name=nextDate]');
@@ -594,6 +947,12 @@ const App = {
     const inp = document.querySelector('input[name=nextDate]'), lab = $('#next-label');
     if (!inp || !lab) return;
     const form = inp.form, p = getPatient(form.dataset.pid);
+    const target = targetDate(form), box = form.querySelector('.time-box'), ti = box.querySelector('input[name=nextTime]');
+    box.hidden = !target;
+    // الساعة المحفوظة لهالتاريخ، إلا إذا انختارت ساعة هلأ
+    if (!ti.dataset.touched) { const [h, m] = (target ? apptTime(p, target) : '').split(':'); ti.dataset.h = h || ''; ti.dataset.m = m || ''; }
+    App.timeUI(box);
+    const timeTxt = target && ti.value ? ' — 🕑 ' + fmtTime(ti.value) : '';
     // لوّن الزر اللي بيطابق التاريخ المختار
     const sDate = form.elements.date.value || todayStr();
     form.querySelectorAll('.quick .chip').forEach(c => {
@@ -601,14 +960,14 @@ const App = {
       const target = q === '0' ? '' : q === 'm' ? addMonths(sDate, 1) : addDays(sDate, +q);
       c.classList.toggle('on', target === inp.value);
     });
-    if (inp.value) { lab.textContent = fmtDate(inp.value); return; }
+    if (inp.value) { lab.textContent = fmtDate(inp.value) + timeTxt; return; }
     if (p && p.category === 'active') {
       const date = form.elements.date.value || todayStr();
       // منحسب كأنو هالجلسة انحفظت بالمربعات المعلّمة هلأ
       const others = sessionsOf(p.id).filter(s => s.id !== form.dataset.sid)
         .concat([{ date, wire: form.elements.wire.checked, xray: form.elements.xray.checked }]);
       const auto = protocolNextAfter(protocolItems(p, others, date), date);
-      lab.textContent = auto ? 'حسب البروتوكول: ' + fmtDate(auto.due) + ' (' + (auto.type === 'wire' ? 'تبديل سلك ' : 'تصوير ') + auto.n + ')' : 'خلصت مواعيد البروتوكول';
+      lab.textContent = auto ? 'حسب البروتوكول: ' + fmtDate(auto.due) + timeTxt + ' (' + itemLabel(auto) + ')' : 'خلصت مواعيد البروتوكول';
     } else lab.textContent = 'ما في موعد محدد';
   },
 
@@ -641,43 +1000,35 @@ const App = {
     const p = getPatient(pid);
     if (newDate === typeDues(p, type)[n - 1]) return toast('نفس الموعد');
     const res = moveAppointment(p, statusOf(p).items, type, n, newDate, f.elements.shift.checked, f.elements.shiftOther.checked);
-    // alert وليس toast: النافذة المفتوحة بتغطي الـ toast
-    if (res.error) return alert('ما بيمشي: هيك ' + (res.error.type === 'wire' ? 'تبديل السلك ' : 'التصوير ') + res.error.n +
+    // نافذة وليس toast: النافذة المفتوحة بتغطي الـ toast
+    if (res.error) return tell('ما بيمشي: هيك ' + (res.error.type === 'wire' ? 'تبديل السلك ' : 'التصوير ') + res.error.n +
       ' بيصير قبل الموعد اللي قبلو أو بنفس يومو. اختار تاريخ تاني أو علّم خيار السحب.');
     await App.applyMoves(p, res.moves);
     $('#qd').close(); toast('انعدّل الموعد ✓'); render();
   },
   async resetMoves(pid) {
-    if (!confirm('ترجيع كل مواعيد السلك والتصوير لتواريخها الأصلية حسب البروتوكول؟')) return;
+    if (!await ask('ترجيع كل مواعيد السلك والتصوير لتواريخها الأصلية حسب البروتوكول؟')) return;
     await App.applyMoves(getPatient(pid), null);
     toast('رجعت المواعيد الأصلية'); render();
   },
   async applyMoves(p, moves) {
     const np = { ...p };
     if (moves) np.moves = moves; else delete np.moves;
-    // إذا "الموعد الجاي" بآخر جلسة كان واحد من المواعيد اللي تغيّرت، منحدّثه كمان
-    const last = sortSessionsDesc(sessionsOf(p.id))[0];
-    let nextDate = null;
-    if (last && last.nextDate) for (const type of ['wire', 'xray']) {
-      const i = typeDues(p, type).indexOf(last.nextDate);
-      if (i < 0) continue;
-      const d = typeDues(np, type)[i];
-      if (d !== last.nextDate && d > last.date) { nextDate = d; break; }
-    }
+    if (p.times) np.times = shiftTimes(p.times, allDues(p), allDues(np));
     await DB.put('patients', np);
-    if (nextDate) await DB.put('sessions', { ...last, nextDate });
+    await syncNextDate(p, np);
     await load();
   },
   async saveQuick(e, pid) {
     e.preventDefault();
     const f = e.target, date = f.elements.date.value, wire = f.elements.wire.checked, xray = f.elements.xray.checked;
     if (!date) return toast('اختار التاريخ');
-    if (!wire && !xray) return toast('علّم شي واحد على الأقل');
+    if (!wire && !xray) return tell('علّم شي واحد على الأقل');
     const p = getPatient(pid);
     const same = sessionsOf(pid).find(s => s.date === date);
     let s;
     if (same) s = { ...same, wire: same.wire || wire, xray: same.xray || xray }; // في جلسة بنفس اليوم: منضيف عليها
-    else s = { id: DB.newId(), patientId: pid, createdAt: Date.now(), date, wire, xray, nextDate: '', important: false, nextRequired: '',
+    else s = { id: DB.newId(), patientId: pid, createdAt: Date.now(), date, wire, xray, nextDate: '', nextRequired: '',
       work: [wire && 'تبديل السلك', xray && 'تصوير'].filter(Boolean).join(' + '), notes: 'تسجيل سريع' };
     if (p.demo) s.demo = true;
     await DB.put('sessions', s); await load();
@@ -694,64 +1045,26 @@ const App = {
     s.nextRequired = (f.get('nextRequired') || '').trim();
     s.notes = (f.get('notes') || '').trim();
     if (p.category === 'active') { s.wire = f.has('wire'); s.xray = f.has('xray'); }
-    if (p.category !== 'archive') { s.nextDate = f.get('nextDate') || ''; s.important = f.get('important') === '1'; }
+    for (const [c] of CURRENCIES) {
+      const v = parseMoney(f.get('paid' + c));
+      if (v === null) return tell('المبلغ المدفوع لازم يكون رقم');
+      if (v) s['paid' + c] = v; else delete s['paid' + c];
+    }
+    s.nextDate = f.get('nextDate') || '';
     if (s.nextDate && s.nextDate <= s.date) return toast('الموعد الجاي لازم يكون بعد تاريخ الجلسة');
     if (p.demo) s.demo = true;
-    await DB.put('sessions', s); await load();
+    const target = targetDate(e.target), time = f.get('nextTime') || '';
+    await DB.put('sessions', s);
+    if (target && time !== apptTime(p, target)) await DB.put('patients', { ...p, times: setApptTime(p.times, target, time) });
+    await load();
     if (p.category === 'active' && s.wire && !(old && old.wire) && s.date === todayStr()) S.askSurvey = { pid, sid: s.id };
-    toast('انحفظت الجلسة ✓'); goBackOr('patient/' + pid);
+    toast('انحفظت الجلسة ✓'); goBack();
   },
   async deleteSession(sid) {
-    const ph = S.photos.filter(f => f.sessionId === sid);
-    if (!confirm('حذف هالجلسة؟' + (ph.length ? '\nانتباه: رح تنحذف كمان صور الاستبيانات المرفوعة عليها (' + ph.length + ').' : ''))) return;
+    const ph = S.photos.filter(f => f.sessionId === sid), s = S.sessions.find(x => x.id === sid), money = moneyText(paidTotals([s]));
+    if (!await ask('حذف هالجلسة؟' + (money ? '\nانتباه: رح تنحذف كمان الدفعة المسجّلة فيها (' + money + ').' : '') +
+      (ph.length ? '\nانتباه: رح تنحذف كمان صور الاستبيانات المرفوعة عليها (' + ph.length + ').' : ''), 'حذف')) return;
     await DB.removeSession(sid, ph.map(f => f.id)); await load(); toast('انحذفت'); render();
-  },
-
-  async addPhotos(input, pid, sid, slot) {
-    const files = [...input.files];
-    input.value = '';
-    if (!files.length) return;
-    toast('عم احفظ…');
-    let ok = 0;
-    for (const file of files) {
-      try {
-        const data = await compressImage(file);
-        await DB.addPhoto({ id: DB.newId(), patientId: pid, sessionId: sid, slot, createdAt: Date.now(), size: data.length }, data);
-        ok++;
-      } catch (err) {
-        alert('ما قدرت احفظ الصورة "' + file.name + '". تأكد إنها صورة وإنو في مساحة بالموبايل.');
-      }
-    }
-    await load(); render();
-    if (ok) toast('انرفعت ' + (ok === 1 ? 'الصورة' : ok + ' صور') + ' ✓');
-  },
-  async openPhoto(id) {
-    const data = await DB.getPhotoData(id), d = $('#pv'), f = S.photos.find(x => x.id === id);
-    if (!data || !d || !f) return toast('الصورة مو موجودة');
-    const p = getPatient(f.patientId), s = S.sessions.find(x => x.id === f.sessionId);
-    $('#pv-img').src = data;
-    const a = $('#pv-down');
-    a.href = data;
-    a.download = 'استبيان-' + (p ? p.name : '') + '-' + (s ? s.date : '') + '-يوم' + f.slot + '.jpg';
-    $('#pv-del').onclick = async () => {
-      if (!confirm('حذف هالصورة؟ ما في رجعة.')) return;
-      await DB.removePhoto(id); await load(); toast('انحذفت'); render();
-    };
-    d.showModal();
-  },
-  async copySurvey(pid, sid) {
-    const text = surveyText(getPatient(pid), S.sessions.find(x => x.id === sid));
-    try { await navigator.clipboard.writeText(text); alert('انتسخت الرسالة ✓'); }
-    catch (err) { prompt('انسخ الرسالة:', text); }
-  },
-  async saveSurveyTemplate() {
-    const v = $('#sv-tpl').value.trim();
-    if (!v) return toast('النص فاضي');
-    if (!v.includes('{التواريخ}') && !confirm('النص ما فيه {التواريخ}، يعني الرسالة رح تنبعت بدون تواريخ. بدك تحفظ هيك؟')) return;
-    await DB.setSetting('surveyTemplate', v); S.settings.surveyTemplate = v; toast('انحفظ ✓');
-  },
-  async resetSurveyTemplate() {
-    await DB.setSetting('surveyTemplate', DEFAULT_SURVEY_TEMPLATE); S.settings.surveyTemplate = DEFAULT_SURVEY_TEMPLATE; toast('رجع النص الافتراضي'); render();
   },
 
   async saveTemplate() {
@@ -765,7 +1078,7 @@ const App = {
 
   async exportBackup() {
     const data = { app: 'ortho-followup', version: 2, exportedAt: new Date().toISOString(),
-      patients: S.patients, sessions: S.sessions,
+      patients: S.patients.concat(S.legacy), sessions: S.sessions,
       settings: { waTemplate: S.settings.waTemplate, surveyTemplate: S.settings.surveyTemplate } };
     if (S.photos.length) toast('عم جهّز النسخة…');
     const parts = [JSON.stringify(data).slice(0, -1) + ',"photos":[\n'];
@@ -791,18 +1104,17 @@ const App = {
     const file = input.files[0]; if (!file) return;
     const had = new Set(S.photos.map(f => f.id)), added = [];
     try {
-      // القراءة الأولى: فحص الملف كامل وعدّ محتواه، بدون ما نغيّر شي
+      // القراءة الأولى: فحص الملف كامل، بدون ما نغيّر شي
       const data = await readBackup(file);
       if (!Array.isArray(data.patients) || !Array.isArray(data.sessions)) throw new Error('bad');
       const hasPhotos = data.photoCount !== null;
-      // نسخة قديمة بدون صور: منخلّي الصور اللي جلستها موجودة بالنسخة
+      // نسخة قديمة بدون صور: منخلّي الصور اللي مريضها موجود بالنسخة
       let dropIds = hasPhotos ? [] : S.photos.filter(f => !data.sessions.some(s => s.id === f.sessionId && s.patientId === f.patientId)).map(f => f.id);
       let note = '';
       if (hasPhotos) note = ' و' + data.photoCount + ' صورة استبيان';
       else if (S.photos.length) note = '\n(نسخة قديمة بدون صور' + (dropIds.length ? '، و' + dropIds.length + ' من صورك الحالية رح تنحذف' : '') + ')';
-      if (!confirm('الملف فيه ' + data.patients.length + ' مريض و' + data.sessions.length + ' جلسة' + note + '.\nرح ينحذف كل شي موجود حالياً وينستبدل بمحتوى الملف. متأكد؟')) return;
+      if (!await ask('الملف فيه ' + data.patients.length + ' مريض و' + data.sessions.length + ' جلسة' + note + '.\nرح ينحذف كل شي موجود حالياً وينستبدل بمحتوى الملف. متأكد؟', 'استيراد')) return;
       if (hasPhotos) {
-        // القراءة التانية: منضيف الصور على دفعات، والقديم ما بينحذف إلا بعد ما يخلص كل شي
         toast('عم استورد…');
         const inFile = new Set();
         await readBackup(file, async batch => {
@@ -813,41 +1125,264 @@ const App = {
       }
       await DB.replaceAll(data.patients, data.sessions, dropIds);
       added.length = 0;
-      if (data.settings && data.settings.waTemplate) await DB.setSetting('waTemplate', data.settings.waTemplate);
-      if (data.settings && data.settings.surveyTemplate) await DB.setSetting('surveyTemplate', data.settings.surveyTemplate);
+      const st = data.settings || {};
+      for (const k of ['waTemplate', 'surveyTemplate']) if (st[k]) await DB.setSetting(k, st[k]);
       await DB.setSetting('lastBackup', new Date().toISOString());
-      await load(); toast('رجعت البيانات ✓'); render();
+      S.undo = null; await DB.setSetting('undo', null); // لقطة قديمة ما بتنفع بعد الاستيراد
+      await load(); await cleanPhotos(); toast('رجعت البيانات ✓'); render(); offerLegacy();
     } catch (err) {
-      // فشل بالنص: منشيل الصور اللي انضافت، والبيانات القديمة متل ما هي
       if (added.length) await DB.removePhotos(added).catch(() => {});
-      alert(err && err.name === 'QuotaExceededError' ? 'ما في مساحة كافية بالموبايل. بياناتك الحالية ما تغيّرت.' : 'هالملف مو نسخة احتياطية صالحة من التطبيق.');
+      await tell(err && err.name === 'QuotaExceededError' ? 'ما في مساحة كافية بالموبايل. بياناتك الحالية ما تغيّرت.' : 'هالملف مو نسخة احتياطية صالحة من التطبيق.');
     } finally { input.value = ''; }
   },
 
   async deleteDemo() {
-    if (!confirm('حذف كل المرضى التجريبيين مع جلساتهم؟')) return;
+    if (!await ask('حذف كل المرضى التجريبيين مع جلساتهم؟', 'حذف')) return;
     for (const p of S.patients.filter(x => x.demo)) await DB.removePatient(p.id, sessionsOf(p.id).map(s => s.id), photosOf(p.id).map(f => f.id));
     await load(); toast('انحذفت البيانات التجريبية'); render();
   },
-  async addDemo() { await seedDemo(); await load(); toast('انضافت البيانات التجريبية'); render(); }
+  async addDemo() { await seedDemo(); await load(); toast('انضافت البيانات التجريبية'); render(); },
+
+  async undoLast() {
+    const u = S.undo; if (!u) return;
+    $('#undo-pill').hidden = true;
+    if (!await ask('تراجع عن: ' + u.label + '؟', 'تراجع')) return;
+    const d = JSON.parse(u.data);
+    await DB.restore(d.patients, d.sessions, d.photos);
+    S.undo = null; await DB.setSetting('undo', null);
+    await load(); await cleanPhotos();
+    toast('رجع متل ما كان ✓');
+    const [view, id] = location.hash.replace(/^#\/?/, '').split('/');
+    if (['patient', 'edit', 'session', 'pay', 'survey'].includes(view) && !getPatient(id)) go('home'); else render();
+  },
+  setUndoPill(on) {
+    try { localStorage.setItem('green-undoPill', on ? 'on' : 'off'); } catch (e) { /* ما انحفظ الخيار */ }
+    if (!on) $('#undo-pill').hidden = true;
+  },
+
+  /* ---- ساعة الموعد وأيام الأسبوع ---- */
+  timeUI(box) {
+    const ti = box.querySelector('input[name=nextTime]');
+    ti.value = ti.dataset.h ? ti.dataset.h + ':' + (ti.dataset.m || '00') : '';
+    box.querySelectorAll('.pill-btn[data-h]').forEach(b => b.classList.toggle('on', b.dataset.h === ti.dataset.h));
+    box.querySelectorAll('.pill-btn[data-m]').forEach(b => { b.classList.toggle('on', !!ti.dataset.h && b.dataset.m === ti.dataset.m); b.disabled = !ti.dataset.h; });
+  },
+  pickHour(btn, h) {
+    const box = btn.closest('.time-box'), ti = box.querySelector('input[name=nextTime]');
+    ti.dataset.h = h; ti.dataset.touched = '1'; if (!h) ti.dataset.m = ''; else if (!ti.dataset.m) ti.dataset.m = '00';
+    App.timeUI(box); App.nextLabel();
+  },
+  pickMin(btn, m) {
+    const box = btn.closest('.time-box'), ti = box.querySelector('input[name=nextTime]');
+    ti.dataset.m = m; ti.dataset.touched = '1';
+    App.timeUI(box); App.nextLabel();
+  },
+  drawWeek(form) {
+    const wk = form.querySelector('.wk'), sel = form.elements[wk.dataset.input].value, t = todayStr();
+    if (wk.dataset.sel !== sel) { wk.dataset.sel = sel; wk.dataset.ws = ''; }
+    const ws = wk.dataset.ws || weekRange(sel || t)[0];
+    wk.dataset.ws = ws;
+    let days = '';
+    for (let i = 0; i < 7; i++) {
+      const d = addDays(ws, i), [, m, dd] = d.split('-');
+      days += '<button type="button" class="wk-day' + (d === sel ? ' on' : '') + (weekday(d) === 5 ? ' fri' : '') + '"' + (d <= wk.dataset.after ? ' disabled' : '') +
+        ' data-d="' + d + '" onclick="App.pickDay(this)"><span>' + DAY_NAMES[weekday(d)] + '</span><b>' + (+dd) + '/' + (+m) + '</b></button>';
+    }
+    const n = Math.round(diffDays(ws, weekRange(t)[0]) / 7);
+    const arrow = (step, label, path) => '<button type="button" class="icon-btn" onclick="App.shiftWeek(this,' + step + ')" aria-label="' + label + '"><svg viewBox="0 0 24 24"><path d="' + path + '"/></svg></button>';
+    wk.innerHTML = '<div class="wk-head">' + arrow(-7, 'الأسبوع السابق', 'M9 18l6-6-6-6') +
+      '<span>' + (n < 0 ? 'أسبوع سابق' : n === 0 ? 'هالأسبوع' : n === 1 ? 'الأسبوع الجاي' : 'بعد ' + n + ' أسابيع') + ' <small>(' + fmtShort(ws) + ' – ' + fmtShort(addDays(ws, 6)) + ')</small></span>' +
+      arrow(7, 'الأسبوع التالي', 'M15 18l-6-6 6-6') + '</div><div class="wk-days">' + days + '</div>';
+  },
+  shiftWeek(btn, step) {
+    const wk = btn.closest('.wk');
+    wk.dataset.ws = addDays(wk.dataset.ws, step);
+    App.drawWeek(btn.closest('form'));
+  },
+  pickDay(btn) {
+    const form = btn.closest('form');
+    form.elements[btn.closest('.wk').dataset.input].value = btn.dataset.d;
+    App.drawWeek(form);
+  },
+
+  /* ---- تغيير تاريخ/ساعة موعد (من مواعيد هالأسبوع أو صفحة المريض) ---- */
+  openAppt(pid, date) {
+    const p = getPatient(pid), t = todayStr(), st = statusOf(p), last = sortSessionsDesc(sessionsOf(pid))[0];
+    const items = st.items.filter(i => i.due === date && (i.status === 'late' || i.status === 'upcoming'));
+    const old = $('#apd'); if (old) old.remove();
+    const d = document.createElement('dialog');
+    d.id = 'apd'; d.className = 'sheet';
+    d.innerHTML = '<h3>موعد ' + esc(p.name) + '</h3><p class="hint">' + fmtDate(date) + (items.length ? ' — ' + items.map(itemLabel).join(' و ') : '') + '</p>' +
+      '<form class="form" onsubmit="App.saveAppt(event,\'' + pid + '\',\'' + date + '\')">' +
+      '<div class="wk" data-input="apptDate"></div>' +
+      '<label class="small-lbl">أو اختار أي تاريخ<input type="date" name="apptDate" required value="' + date + '" oninput="App.drawWeek(this.form)"></label>' +
+      timePicker(apptTime(p, date)) +
+      '<button class="btn primary block" type="submit">حفظ</button></form>' +
+      '<div class="shift-step" hidden></div>' +
+      '<div class="btn-row">' + (location.hash.indexOf('#/patient/') === 0 ? '' : '<button type="button" class="btn" onclick="go(\'patient/' + pid + '\')">صفحة المريض</button>') +
+      '<button type="button" class="btn" onclick="this.closest(\'dialog\').close()">إلغاء</button></div>';
+    d.addEventListener('close', () => d.remove());
+    $('#main').appendChild(d);
+    App.timeUI(d.querySelector('.time-box'));
+    const yesterday = addDays(t, -1);
+    d.querySelector('.wk').dataset.after = last && last.date > yesterday ? last.date : yesterday;
+    App.drawWeek(d.querySelector('form'));
+    d.showModal();
+  },
+  async saveAppt(e, pid, date) {
+    e.preventDefault();
+    const form = e.target, newDate = form.elements.apptDate.value, time = form.elements.nextTime.value;
+    if (!newDate) return tell('اختار التاريخ');
+    if (newDate === date) {
+      if (date < todayStr()) return tell('هالموعد فات، اختار تاريخ جديد');
+      return App.applyAppt(pid, date, date, time, null);
+    }
+    const p = getPatient(pid), st = statusOf(p), last = sortSessionsDesc(sessionsOf(pid))[0];
+    if (newDate < todayStr()) return tell('اختار تاريخ من اليوم ولقدّام');
+    if (last && newDate <= last.date) return tell('الموعد لازم يكون بعد آخر جلسة (' + fmtShort(last.date) + ')');
+    const items = st.items.filter(i => i.due === date && (i.status === 'late' || i.status === 'upcoming'));
+    if (!items.length) return App.applyAppt(pid, date, newDate, time, null);
+    for (const i of items) {
+      const prev = i.n > 1 ? typeDues(p, i.type)[i.n - 2] : p.startDate;
+      if (newDate <= prev) return tell(itemLabel(i) + ' لازم يكون بعد ' + (i.n > 1 ? itemName(i.type) + ' ' + (i.n - 1) + ' (' + fmtShort(prev) + ')' : 'بداية العلاج'));
+    }
+    const plan = (shift, other) => {
+      let cur = p;
+      for (const i of items) {
+        if (typeDues(cur, i.type)[i.n - 1] === newDate) continue;
+        const r = moveAppointment(cur, st.items, i.type, i.n, newDate, shift, other);
+        if (r.error) return null;
+        cur = { ...cur, moves: r.moves };
+      }
+      return cur.moves;
+    };
+    const one = items.length === 1 ? items[0] : null, otherType = one && one.type === 'wire' ? 'xray' : 'wire';
+    const name = x => x === 'wire' ? 'السلك' : 'التصوير';
+    const options = [
+      { moves: plan(true, false), label: one ? 'اسحب مواعيد ' + name(one.type) + ' اللي بعدو' : 'اسحب اللي بعدو بنفس الفرق', cls: 'primary' },
+      one ? { moves: plan(true, true), label: 'اسحب السلك والتصوير سوا', cls: '' } : null,
+      { moves: plan(false, false), label: 'لا، خلّي الباقي على البروتوكول', cls: '' }
+    ].filter((o, k, all) => o && o.moves && all.findIndex(x => x && JSON.stringify(x.moves) === JSON.stringify(o.moves)) === k);
+    if (!options.length) return tell('ما بيمشي: هيك بيخرب ترتيب المواعيد. اختار تاريخ تاني.');
+    if (options.length === 1) return App.applyAppt(pid, date, newDate, time, options[0].moves);
+    const diff = diffDays(newDate, date), box = form.closest('dialog').querySelector('.shift-step');
+    const after = moves => {
+      const np = { ...p, moves };
+      const list = (one ? [one.type, otherType] : ['wire', 'xray']).map(t => {
+        const d = typeDues(np, t).find(x => x > newDate);
+        return d ? name(t) + ' ' + fmtShort(d) : '';
+      }).filter(Boolean);
+      return list.length ? 'الجاي: ' + list.join(' · ') : 'ما في مواعيد بعدو';
+    };
+    box.innerHTML = '<div class="ask"><div class="lbl">التاريخ صار ' + fmtDate(newDate) + ' (' + (diff > 0 ? 'تأخّر ' : 'تقدّم ') + daysTxt(diff) + ').<br>شو بتعمل بالمواعيد اللي بعدو؟</div></div>' +
+      options.map((o, k) => '<button type="button" class="btn block ' + o.cls + '" data-k="' + k + '">' + o.label + '<small>' + after(o.moves) + '</small></button>').join('') +
+      '<button type="button" class="btn block" data-back>رجوع لتعديل التاريخ</button>';
+    box.querySelectorAll('[data-k]').forEach(b => b.onclick = () => App.applyAppt(pid, date, newDate, time, options[+b.dataset.k].moves));
+    box.querySelector('[data-back]').onclick = () => { box.hidden = true; form.hidden = false; };
+    form.hidden = true; box.hidden = false;
+  },
+  async applyAppt(pid, date, newDate, time, moves) {
+    const p = getPatient(pid), np = { ...p }, last = sortSessionsDesc(sessionsOf(pid))[0];
+    if (moves) np.moves = moves;
+    const times = moves ? shiftTimes(p.times, allDues(p), allDues(np)) : { ...(p.times || {}) };
+    // ساعة الموعد القديم بتنشال بس إذا ما صار تاريخو لموعد تاني انسحب لعليه
+    if (newDate !== date && !(moves && allDues(np).includes(date))) delete times[date];
+    np.times = setApptTime(times, newDate, time);
+    if (JSON.stringify(np) !== JSON.stringify(p)) await DB.put('patients', np);
+    if (last && last.nextDate === date && newDate !== date) await DB.put('sessions', { ...last, nextDate: newDate });
+    else if (moves) await syncNextDate(p, np);
+    await load(); const dlg = $('#apd'); if (dlg) dlg.close();
+    toast(newDate !== date ? 'انعدّل الموعد ✓' : 'انحفظ ✓'); render();
+  },
+
+  toggleTheme() { applyTheme(document.documentElement.dataset.theme !== 'dark'); if (location.hash.startsWith('#/settings')) render(); },
+  fuPick(n) { const i = document.querySelector('#fud input[name=fuDate]'); if (i) i.value = addDays(todayStr(), n); },
+  async saveFollowUp(e, pid) {
+    e.preventDefault();
+    const f = e.target.elements, p = getPatient(pid), nextDate = f.fuDate.value, time = f.nextTime.value;
+    if (!p) return;
+    const last = sortSessionsDesc(sessionsOf(pid))[0];
+    let date = p.finishedAt || todayStr();
+    if (last && last.date > date) date = last.date;
+    if (!nextDate || nextDate <= todayStr() || nextDate <= date) return tell('اختار تاريخ بعد اليوم');
+    const s = { id: DB.newId(), patientId: pid, createdAt: Date.now(), date, work: '', nextRequired: '', notes: 'نهاية البحث', wire: false, xray: false, nextDate, isFollowUp: true };
+    if (p.demo) s.demo = true;
+    await DB.put('sessions', s);
+    if (time) await DB.put('patients', { ...p, times: setApptTime(p.times, nextDate, time) });
+    await load(); $('#fud').close(); toast('انحفظ الموعد ✓'); render();
+  },
+
+  /* ---- الاستبيانات ---- */
+  async addPhotos(input, pid, sid, slot) {
+    const files = [...input.files];
+    input.value = '';
+    if (!files.length) return;
+    toast('عم احفظ…');
+    let ok = 0;
+    for (const file of files) {
+      try {
+        const data = await compressImage(file);
+        await DB.addPhoto({ id: DB.newId(), patientId: pid, sessionId: sid, slot, createdAt: Date.now(), size: data.length }, data);
+        ok++;
+      } catch (err) {
+        await tell('ما قدرت احفظ الصورة "' + file.name + '". تأكد إنها صورة وإنو في مساحة بالموبايل.');
+      }
+    }
+    await load(); render();
+    if (ok) toast('انرفعت ' + (ok === 1 ? 'الصورة' : ok + ' صور') + ' ✓');
+  },
+  async openPhoto(id) {
+    const data = await DB.getPhotoData(id), f = S.photos.find(x => x.id === id);
+    if (!data || !f) return toast('الصورة مو موجودة');
+    const p = getPatient(f.patientId);
+    const d = document.createElement('dialog');
+    d.id = 'pv'; d.className = 'sheet';
+    d.innerHTML = '<img class="sv-view" alt="صورة الاستبيان"><div class="btn-row"><a class="btn">تنزيل</a>' +
+      '<button type="button" class="btn danger-outline">حذف</button><button type="button" class="btn" onclick="this.closest(\'dialog\').close()">إغلاق</button></div>';
+    d.querySelector('img').src = data;
+    const a = d.querySelector('a');
+    const s = S.sessions.find(x => x.id === f.sessionId);
+    a.href = data; a.download = 'استبيان-' + (p ? p.name : '') + '-' + (s ? s.date : '') + '-يوم' + f.slot + '.jpg';
+    d.querySelector('.danger-outline').onclick = async () => {
+      if (!await ask('حذف هالصورة؟', 'حذف')) return;
+      d.close(); await App.removePhoto(id);
+    };
+    d.addEventListener('close', () => d.remove());
+    $('#main').appendChild(d);
+    d.showModal();
+  },
+  async removePhoto(id) { await DB.removePhoto(id); await load(); toast('انحذفت'); render(); },
+  async copySurvey(pid, sid) {
+    const text = surveyText(getPatient(pid), S.sessions.find(x => x.id === sid));
+    try { await navigator.clipboard.writeText(text); await tell('انتسخت الرسالة ✓'); }
+    catch (err) { await tell('انسخ الرسالة:\n' + text); }
+  },
+  async saveSurveyTemplate() {
+    const v = $('#sv-tpl').value.trim();
+    if (!v) return toast('النص فاضي');
+    if (!v.includes('{التواريخ}') && !await ask('النص ما فيه {التواريخ}، يعني الرسالة رح تنبعت بدون تواريخ. بدك تحفظ هيك؟')) return;
+    await DB.setSetting('surveyTemplate', v); S.settings.surveyTemplate = v; toast('انحفظ ✓');
+  },
+  async resetSurveyTemplate() {
+    await DB.setSetting('surveyTemplate', DEFAULT_SURVEY_TEMPLATE); S.settings.surveyTemplate = DEFAULT_SURVEY_TEMPLATE; toast('رجع النص الافتراضي'); render();
+  }
 };
 
 /* ---------- بيانات تجريبية (3 مرضى وهميين) ---------- */
 async function seedDemo() {
   const t = todayStr();
   const P = o => ({ id: DB.newId(), createdAt: Date.now(), demo: true, group: '', notes: '', ...o });
-  const Ss = (pid, o) => ({ id: DB.newId(), patientId: pid, createdAt: Date.now(), demo: true, work: '', nextRequired: '', notes: '', wire: false, xray: false, nextDate: '', important: false, ...o });
+  const Ss = (pid, o) => ({ id: DB.newId(), patientId: pid, createdAt: Date.now(), demo: true, work: '', nextRequired: '', notes: '', wire: false, xray: false, nextDate: '', ...o });
   const st = addDays(t, -52);
-  const a = P({ name: 'سامر الخطيب (تجريبي)', phone: '0911111111', category: 'active', group: 'A', startDate: st, notes: 'مريض تجريبي — بحث نشط' });
-  const b = P({ name: 'ليلى حداد (تجريبي)', phone: '0922222222', category: 'archive', startDate: addDays(t, -400), notes: 'مريضة تجريبية — أرشيف' });
-  const c = P({ name: 'كريم نصر (تجريبي)', phone: '0933333333', category: 'rare', startDate: addDays(t, -120), notes: 'عضة مفتوحة هيكلية — حالة نادرة تجريبية' });
+  const a = P({ name: 'سامر الخطيب (تجريبي)', phone: '0911111111', category: 'active', group: 'A', startDate: st, costSYP: 3000000, notes: 'مريض تجريبي — بحث نشط' });
+  const b = P({ name: 'رنا الأحمد (تجريبي)', phone: '0922222222', category: 'active', group: 'B', startDate: addDays(t, -10), costUSD: 400, notes: 'مريضة تجريبية — بحث نشط' });
+  const c = P({ name: 'كريم نصر (تجريبي)', phone: '0933333333', category: 'finished', startDate: addDays(t, -200), finishedAt: addDays(t, -35), notes: 'مريض تجريبي — بحث منتهي' });
   const sessions = [
-    Ss(a.id, { date: st, work: 'تركيب الأجهزة الثابتة + سلك 0.014 NiTi', nextRequired: 'تبديل السلك', nextDate: addDays(st, 21), important: true }),
-    Ss(a.id, { date: addDays(st, 21), work: 'تبديل السلك إلى 0.016 NiTi', wire: true, nextRequired: 'تصوير', nextDate: addDays(st, 28), important: true }),
-    Ss(a.id, { date: addDays(st, 29), work: 'تصوير شعاعي', xray: true, nextRequired: 'تبديل سلك', nextDate: addDays(st, 42), important: true }),
-    Ss(b.id, { date: addDays(t, -400), work: 'بداية العلاج', notes: 'جلسة تجريبية' }),
-    Ss(b.id, { date: addDays(t, -60), work: 'فك الأجهزة وتركيب المثبتة' }),
-    Ss(c.id, { date: addDays(t, -35), work: 'متابعة + تعديل الجهاز', nextRequired: 'تقييم النمو', nextDate: addDays(t, -5), important: true })
+    Ss(a.id, { date: st, work: 'تركيب الأجهزة الثابتة + سلك 0.014 NiTi', nextRequired: 'تبديل السلك', nextDate: addDays(st, 21), paidSYP: 1000000 }),
+    Ss(a.id, { date: addDays(st, 21), work: 'تبديل السلك إلى 0.016 NiTi', wire: true, nextRequired: 'تصوير', nextDate: addDays(st, 28), paidSYP: 250000 }),
+    Ss(a.id, { date: addDays(st, 29), work: 'تصوير شعاعي', xray: true, nextRequired: 'تبديل سلك', nextDate: addDays(st, 42) }),
+    Ss(b.id, { date: addDays(t, -10), work: 'تركيب الأجهزة', paidUSD: 100 }),
+    Ss(c.id, { date: addDays(t, -35), work: 'نهاية البحث', nextDate: addDays(t, -5), paidSYP: 500000 })
   ];
   for (const p of [a, b, c]) await DB.put('patients', p);
   for (const s of sessions) await DB.put('sessions', s);
@@ -857,15 +1392,23 @@ async function seedDemo() {
 async function start() {
   try {
     await load();
+    S.undo = await DB.getSetting('undo', null);
+    if (S.undo && Date.now() - S.undo.at > 864e5) S.undo = null; // أقدم من يوم: ما بيرجع
+    await cleanPhotos();
     if (!S.settings.firstUse) { const now = new Date().toISOString(); await DB.setSetting('firstUse', now); S.settings.firstUse = now; }
-    if (!(await DB.getSetting('demoSeeded', false)) && S.patients.length === 0) { await seedDemo(); await DB.setSetting('demoSeeded', true); await load(); }
+    if (!(await DB.getSetting('demoSeeded', false)) && S.patients.length + S.legacy.length === 0) { await seedDemo(); await DB.setSetting('demoSeeded', true); await load(); }
   } catch (err) {
     $('#main').innerHTML = '<div class="banner danger">صار خطأ بفتح قاعدة البيانات: ' + esc(err.message) + '</div>';
     return;
   }
-  window.addEventListener('hashchange', () => { S.navCount++; render(); window.scrollTo(0, 0); });
-  $('#back').onclick = () => goBackOr('home');
-  render();
+  installUndo();
+  startNav();
+  $('#back').onclick = () => goBack();
+  $('#undo').onclick = () => App.undoLast();
+  $('#theme').onclick = () => App.toggleTheme();
+  applyTheme(document.documentElement.dataset.theme === 'dark');
+  $('#undo-pill').onclick = () => App.undoLast();
+  offerLegacy();
   // اطلب من المتصفح ما يمسح البيانات
   if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
   // إعادة الرسم عند فتح التطبيق بيوم جديد
